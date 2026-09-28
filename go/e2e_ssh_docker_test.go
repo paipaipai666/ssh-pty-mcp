@@ -1093,4 +1093,32 @@ func e2eScenarios40Plus(t *testing.T, srv *Server, deadID string, port int, cont
 	if err != nil || x45b.Stdout == "中文" || x45b.Stdout == "" {
 		t.Fatalf("45: raw gbk passthrough: %q %v", x45b.Stdout, err)
 	}
+
+	// Scenario 46: stream paging via ssh_read_stream.
+	_, pageRun, err := srv.sshShell(ctx, nil, SshShellParams{SessionID: id, Command: "seq 1 300", TimeoutMS: 30000, MaxOutputBytes: 40})
+	if err != nil {
+		t.Fatalf("46: run: %v", err)
+	}
+	if !pageRun.Truncated || strings.Contains(pageRun.Output, "1\n2\n") {
+		t.Fatalf("46: tail-only output expected, got %q", pageRun.Output)
+	}
+	var paged strings.Builder
+	off := pageRun.OutputStartOffset
+	for off < pageRun.StreamOffset {
+		_, chunk, err := srv.sshReadStream(ctx, nil, SshReadStreamParams{SessionID: id, FromOffset: off, MaxBytes: 256})
+		if err != nil {
+			t.Fatalf("46: read_stream: %v", err)
+		}
+		paged.WriteString(chunk.Content)
+		off = chunk.NextOffset
+	}
+	full := paged.String()
+	if !strings.Contains(full, "1\r\n") || !strings.Contains(full, "300\r\n") {
+		t.Fatalf("46: paged output incomplete (len=%d): head=%q", len(full), full[:min(40, len(full))])
+	}
+	if !strings.Contains(full, "299\r\n300\r\n") {
+		t.Fatalf("46: paged tail missing: tail=%q", full[max(0, len(full)-40):])
+	}
+	_, _, err = srv.sshReadStream(ctx, nil, SshReadStreamParams{SessionID: id, FromOffset: -1})
+	mustErrContains(t, err, ">= 0", "46 offset validation")
 }

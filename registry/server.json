@@ -1,0 +1,45 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.json",
+  "name": "io.github.paipaipai666/ssh-pty-mcp",
+  "description": "Fluent SSH for AI agents: persistent PTY shell sessions with a vt100 screen model and expect-style waits, a virtual keyboard for TUI programs, SFTP file ops guarded by read-before-write, port forwards (-L/-R/-D), ProxyJump chains, MFA/keyboard-interactive auth, PowerShell/cmd target support, and a full audit trail.",
+  "version": "0.5.0",
+  "packages": [
+    {
+      "registryType": "github",
+      "id": "paipaipai666/ssh-pty-mcp",
+      "version": "0.5.0",
+      "artifacts": [
+        {
+          "arch": "amd64",
+          "os": "linux",
+          "uri": "https://github.com/paipaipai666/ssh-pty-mcp/releases/download/v0.5.0/ssh-pty-mcp_0.5.0_linux_amd64.tar.gz"
+        },
+        {
+          "arch": "arm64",
+          "os": "linux",
+          "uri": "https://github.com/paipaipai666/ssh-pty-mcp/releases/download/v0.5.0/ssh-pty-mcp_0.5.0_linux_arm64.tar.gz"
+        },
+        {
+          "arch": "amd64",
+          "os": "windows",
+          "uri": "https://github.com/paipaipai666/ssh-pty-mcp/releases/download/v0.5.0/ssh-pty-mcp_0.5.0_windows_amd64.zip"
+        },
+        {
+          "arch": "arm64",
+          "os": "windows",
+          "uri": "https://github.com/paipaipai666/ssh-pty-mcp/releases/download/v0.5.0/ssh-pty-mcp_0.5.0_windows_arm64.zip"
+        },
+        {
+          "arch": "amd64",
+          "os": "darwin",
+          "uri": "https://github.com/paipaipai666/ssh-pty-mcp/releases/download/v0.5.0/ssh-pty-mcp_0.5.0_darwin_amd64.tar.gz"
+        },
+        {
+          "arch": "arm64",
+          "os": "darwin",
+          "uri": "https://github.com/paipaipai666/ssh-pty-mcp/releases/download/v0.5.0/ssh-pty-mcp_0.5.0_darwin_arm64.tar.gz"
+        }
+      ]
+    }
+  ]
+}

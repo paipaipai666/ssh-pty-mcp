@@ -15,10 +15,13 @@ Rust; the full history, including the original implementation, is in git.)
 
 ## Install
 
+Prebuilt binaries (linux/windows/darwin, amd64+arm64) are attached to each
+[GitHub release](https://github.com/paipaipai666/ssh-pty-mcp/releases);
+`ssh-pty-mcp -version` prints the build version. Or build from source:
+
 ```sh
 cd go
 go build -o ssh-pty-mcp .
-# put the binary on PATH, then:
 ```
 
 ## MCP client config
@@ -46,6 +49,7 @@ go build -o ssh-pty-mcp .
 | `ssh_ready` | Probe whether the shell is at a prompt |
 | `ssh_type` / `ssh_press` / `ssh_signal` | Type text, press named keys (`ctrl+c`, `f5`, `up`...), send signals |
 | `ssh_expect` / `ssh_screen` | Wait for a regex on stream/screen; read the rendered screen (full or `tail_lines`) |
+| `ssh_read_stream` | Page through raw output by absolute offsets — `ssh_shell` returns only the output tail plus `output_start_offset`; walk forward with `next_offset` to read it all |
 | `ssh_resize` | Resize the PTY (cols x rows) so wide TUI programs render fully |
 | `ssh_forward_open` / `ssh_forward_close` / `ssh_forward_list` | Port forwards: `local` (-L), `remote` (-R), `dynamic` (SOCKS5 -D) |
 | `ssh_known_hosts` | List or remove entries in the local `~/.ssh/known_hosts` (recovery when a host key changes) |

@@ -197,6 +197,9 @@ type SshShellOut struct {
 	TimedOut     bool   `json:"timed_out"`
 	Truncated    bool   `json:"truncated"`
 	StreamOffset int64  `json:"stream_offset"`
+	// Absolute stream offset where this command's output began; page
+	// forward with ssh_read_stream(from_offset=output_start_offset).
+	OutputStartOffset int64 `json:"output_start_offset"`
 }
 
 type SshTypeParams struct {
@@ -458,6 +461,19 @@ type SshForwardListOut struct {
 type SshAuthAnswerParams struct {
 	AuthID  string   `json:"auth_id" jsonschema:"The auth_id returned by ssh_open when interactive auth is pending."`
 	Answers []string `json:"answers" jsonschema:"Answers to the surfaced prompts, in order (e.g. the TOTP code)."`
+}
+
+type SshReadStreamParams struct {
+	SessionID  string `json:"session_id"`
+	FromOffset int64  `json:"from_offset" jsonschema:"Absolute stream offset to start reading from. Use the output_start_offset / stream_offset values returned by ssh_shell, or next_offset from a previous ssh_read_stream."`
+	MaxBytes   int64  `json:"max_bytes,omitempty" jsonschema:"Max bytes to return. Default 65536."`
+}
+
+type SshReadStreamOut struct {
+	Content       string `json:"content"`
+	NextOffset    int64  `json:"next_offset"`
+	EOF           bool   `json:"eof"`
+	TruncatedFrom *int64 `json:"truncated_from,omitempty" jsonschema:"Set when bytes before this offset have fallen out of the 1 MiB ring buffer."`
 }
 
 // ── Shared helpers ──────────────────────────────────────────────────────────
@@ -744,11 +760,12 @@ func (srv *Server) runCore(s *Session, command string, timeout time.Duration, ma
 		"timed_out": timedOut,
 	})
 	return &SshShellOut{
-		Output:       output,
-		ExitCode:     exitCode,
-		TimedOut:     timedOut,
-		Truncated:    truncated,
-		StreamOffset: endOffset,
+		Output:            output,
+		ExitCode:          exitCode,
+		TimedOut:          timedOut,
+		Truncated:         truncated,
+		StreamOffset:      endOffset,
+		OutputStartOffset: cmdStart,
 	}, nil
 }
 
@@ -2029,6 +2046,32 @@ func (srv *Server) sshForwardList(ctx context.Context, req *mcp.CallToolRequest,
 	return nil, SshForwardListOut{Forwards: out}, nil
 }
 
+// ── stream paging ───────────────────────────────────────────────────────────
+
+func (srv *Server) sshReadStream(ctx context.Context, req *mcp.CallToolRequest, p SshReadStreamParams) (*mcp.CallToolResult, SshReadStreamOut, error) {
+	s, err := srv.liveSession(p.SessionID)
+	if err != nil {
+		return nil, SshReadStreamOut{}, err
+	}
+	if p.FromOffset < 0 {
+		return nil, SshReadStreamOut{}, invalid("from_offset must be >= 0")
+	}
+	maxBytes := int64Or(&p.MaxBytes, 65536)
+	b, end, trunc := s.Shared.ReadStream(p.FromOffset)
+	if int64(len(b)) > maxBytes {
+		b = b[:maxBytes]
+	}
+	out := SshReadStreamOut{
+		Content:    string(b),
+		NextOffset: p.FromOffset + int64(len(b)),
+		EOF:        p.FromOffset+int64(len(b)) >= end,
+	}
+	if trunc != nil {
+		out.TruncatedFrom = trunc
+	}
+	return nil, out, nil
+}
+
 // ── known_hosts ─────────────────────────────────────────────────────────────
 
 func (srv *Server) sshResize(ctx context.Context, req *mcp.CallToolRequest, p SshResizeParams) (*mcp.CallToolResult, SshResizeOut, error) {
@@ -2252,4 +2295,8 @@ func RegisterTools(s *mcp.Server, srv *Server) {
 		Name:        "ssh_auth_answer",
 		Description: "Complete a pending ssh_open that returned auth_id + prompts (interactive_auth=true with MFA/keyboard-interactive servers). Pass the answers in prompt order; the returned shape is the normal ssh_open result with session_id. Handshakes expire after 120s.",
 	}, srv.sshAuthAnswer)
+	addTool(s, &mcp.Tool{
+		Name:        "ssh_read_stream",
+		Description: "Page through the session's raw output stream by absolute offsets (the paging companion to ssh_shell). ssh_shell returns only the output TAIL plus output_start_offset/stream_offset; read the full output forward with repeated ssh_read_stream(from_offset=next_offset). The buffer keeps the last 1 MiB; truncated_from reports when older bytes are gone.",
+	}, srv.sshReadStream)
 }
