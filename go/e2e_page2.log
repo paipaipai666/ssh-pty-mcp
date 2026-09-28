@@ -1,6 +1,0 @@
-=== RUN   TestE2EDocker
-    e2e_ssh_docker_test.go:644: 38: refusal message: authentication failed for test@127.0.0.1:32804: ssh: handshake failed: EOF
-    e2e_ssh_docker_test.go:820: scenario 9: ssh-add failed (exit status 2), skipping: Error connecting to agent: No such file or directory
---- PASS: TestE2EDocker (127.07s)
-PASS
-ok  	ssh-pty-mcp	127.142s
