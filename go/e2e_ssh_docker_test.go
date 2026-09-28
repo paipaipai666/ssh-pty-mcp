@@ -704,6 +704,12 @@ func e2eScenario32to39(t *testing.T, srv *Server, id string, port int, container
 	}
 	_, _, err = srv.sshShell(ctx, nil, SshShellParams{SessionID: rsid, Command: "ls /tmp", TimeoutMS: 10000})
 	mustErrContains(t, err, "restricted", "35 blocked")
+	// The classfang#78 class: an allowed prefix must not admit a second
+	// command, and command substitution is banned outright.
+	_, _, err = srv.sshShell(ctx, nil, SshShellParams{SessionID: rsid, Command: "df -h; ls /tmp", TimeoutMS: 10000})
+	mustErrContains(t, err, "restricted", "35 segment bypass")
+	_, _, err = srv.sshShell(ctx, nil, SshShellParams{SessionID: rsid, Command: "df `ls`", TimeoutMS: 10000})
+	mustErrContains(t, err, "substitution", "35 substitution bypass")
 	srv.sshClose(ctx, nil, e2eSID(rsid))
 
 	// Scenario 36: PowerShell container (best-effort image).
@@ -1074,4 +1080,17 @@ func e2eScenarios40Plus(t *testing.T, srv *Server, deadID string, port int, cont
 	srv.fileWrite(ctx, nil, FileWriteParams{SessionID: id, Path: "/tmp/copy_guard_dst.txt", Content: "old", Mode: "overwrite"})
 	_, _, err = srv.sshCopy(ctx, nil, SshCopyParams{FromSession: id, FromPath: "/tmp/copy_guard_src.txt", ToSession: id, ToPath: "/tmp/copy_guard_dst.txt"})
 	mustErrContains(t, err, "file_read", "edge copy guard")
+
+	// Scenario 45: GBK output decoding (Windows cmd.exe cp936 targets).
+	// printf emits the GBK byte sequence for 中文 (D6 D0 CE C4).
+	gbkCmd := "printf '\\326\\320\\316\\304\\n'"
+	_, x45, err := srv.sshExec(ctx, nil, SshExecParams{SessionID: id, Command: gbkCmd, TimeoutMS: 10000, Encoding: "gbk"})
+	if err != nil || x45.Stdout != "中文" {
+		t.Fatalf("45: gbk decode: %q %v", x45.Stdout, err)
+	}
+	// Without encoding the raw GBK bytes pass through untouched.
+	_, x45b, err := srv.sshExec(ctx, nil, SshExecParams{SessionID: id, Command: gbkCmd, TimeoutMS: 10000})
+	if err != nil || x45b.Stdout == "中文" || x45b.Stdout == "" {
+		t.Fatalf("45: raw gbk passthrough: %q %v", x45b.Stdout, err)
+	}
 }

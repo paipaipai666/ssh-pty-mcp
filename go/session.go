@@ -82,14 +82,50 @@ func (m SessionMode) Check(command string) (bool, string) {
 			return true, fmt.Sprintf("blocked by session mode=readonly: matched dangerous pattern '%s'", hit)
 		}
 	case "restricted":
-		for _, re := range m.allow {
-			if re.MatchString(command) {
-				return false, ""
+		// Segment guard: one allowed prefix must not legitimize arbitrary
+		// trailing commands (the classfang#78 bypass: allowlist "^df" must
+		// not admit "df; reboot"). Every command segment split at
+		// terminators (; && || newline) must independently match an
+		// allowlist pattern. Pipelines stay whole ("top -b | head" matches
+		// "^top") — restricted mode is a guard, not a sandbox.
+		for _, seg := range splitCommandSegments(command) {
+			ok := false
+			for _, re := range m.allow {
+				if re.MatchString(seg) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return true, fmt.Sprintf("blocked by session mode=restricted: segment '%s' matches no allowlist pattern", seg)
 			}
 		}
-		return true, "blocked by session mode=restricted: command matches no allowlist pattern"
+		// Command substitution is a second execution channel that regexes
+		// cannot see; ban it outright in restricted mode.
+		if strings.ContainsAny(command, "`") || strings.Contains(command, "$(") {
+			return true, "blocked by session mode=restricted: command substitution (` or $() ) is not allowed"
+		}
+		return false, ""
 	}
 	return false, ""
+}
+
+// splitCommandSegments splits a command line at command terminators.
+func splitCommandSegments(command string) []string {
+	fields := strings.FieldsFunc(command, func(r rune) bool {
+		return r == ';' || r == '\n' || r == '\r'
+	})
+	var out []string
+	for _, f := range fields {
+		for _, seg := range strings.Split(f, "&&") {
+			for _, s := range strings.Split(seg, "||") {
+				if s = strings.TrimSpace(s); s != "" {
+					out = append(out, s)
+				}
+			}
+		}
+	}
+	return out
 }
 
 // screenState is everything the pump mutates and readers poll.
