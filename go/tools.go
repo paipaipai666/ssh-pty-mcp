@@ -10,9 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"reflect"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +39,21 @@ type Server struct {
 	tasksMu  sync.Mutex
 	tasks    map[string]*taskEntry
 	nextTask atomic.Uint64
+
+	forwardsMu  sync.Mutex
+	forwards    map[string]*forwardEntry
+	nextForward atomic.Uint64
+
+	authMu      sync.Mutex
+	pendingAuth map[string]*authPending
+	nextAuth    atomic.Uint64
+}
+
+// authPending is an interactive-auth handshake waiting for answers.
+type authPending struct {
+	gate    *AuthGate
+	done    <-chan authResult
+	created time.Time
 }
 
 type taskEntry struct {
@@ -54,6 +72,8 @@ func NewServer(sessions *SessionManager, audit *AuditLog, maxSessions int) *Serv
 		audit:       audit,
 		maxSessions: maxSessions,
 		tasks:       map[string]*taskEntry{},
+		forwards:    map[string]*forwardEntry{},
+		pendingAuth: map[string]*authPending{},
 	}
 }
 
@@ -83,32 +103,37 @@ func (srv *Server) liveSession(idOrName string) (*Session, error) {
 // ── Param / output types ────────────────────────────────────────────────────
 
 type SshOpenParams struct {
-	Server         string   `json:"server,omitempty" jsonschema:"Named server from ~/.ssh-pty-mcp/servers.toml. Explicit params below override registry values."`
-	Host           string   `json:"host,omitempty" jsonschema:"Hostname, IP, or a Host alias from ~/.ssh/config. Optional when server provides one."`
-	Port           *int     `json:"port,omitempty" jsonschema:"SSH port. Omit to use ~/.ssh/config or 22."`
-	User           string   `json:"user,omitempty" jsonschema:"Login user. Omit to use ~/.ssh/config."`
-	Name           string   `json:"name,omitempty" jsonschema:"Optional alias for this session (must be unique). Usable anywhere session_id is accepted."`
-	ProxyJump      string   `json:"proxy_jump,omitempty" jsonschema:"ProxyJump spec: the name/id of an existing open session (reused as the jump host, no second connection), an alias from servers.toml / ~/.ssh/config, or user@host[:port]."`
-	Mode           string   `json:"mode,omitempty" jsonschema:"Command policy: unrestricted (default), readonly (mutating tools blocked + built-in dangerous command list refused), restricted (commands must match allow regexes)."`
-	Allow          []string `json:"allow,omitempty" jsonschema:"Allowlist regexes for mode=restricted."`
-	Password       string   `json:"password,omitempty" jsonschema:"Password auth (tried after key/agent). Never logged."`
-	PrivateKey     string   `json:"private_key,omitempty" jsonschema:"Path to a private key file (~ allowed)."`
-	Passphrase     string   `json:"passphrase,omitempty" jsonschema:"Passphrase for the private key. Never logged."`
-	UseAgent       *bool    `json:"use_agent,omitempty" jsonschema:"Try the local SSH agent (SSH_AUTH_SOCK; Windows named pipe). Default true."`
-	UseSSHConfig   *bool    `json:"use_ssh_config,omitempty" jsonschema:"Resolve host/port/user/identity via ~/.ssh/config. Default true."`
-	HostKeyPolicy  string   `json:"host_key_policy,omitempty" jsonschema:"accept-new (default, uses ~/.ssh/known_hosts) or off."`
-	Cols           int      `json:"cols,omitempty" jsonschema:"PTY columns. Default 120."`
-	Rows           int      `json:"rows,omitempty" jsonschema:"PTY rows. Default 32."`
-	ConnectTimeout int64    `json:"connect_timeout_ms,omitempty" jsonschema:"Connect timeout in milliseconds. Default 15000."`
+	Server          string   `json:"server,omitempty" jsonschema:"Named server from ~/.ssh-pty-mcp/servers.toml. Explicit params below override registry values."`
+	Host            string   `json:"host,omitempty" jsonschema:"Hostname, IP, or a Host alias from ~/.ssh/config. Optional when server provides one."`
+	Port            *int     `json:"port,omitempty" jsonschema:"SSH port. Omit to use ~/.ssh/config or 22."`
+	User            string   `json:"user,omitempty" jsonschema:"Login user. Omit to use ~/.ssh/config."`
+	Name            string   `json:"name,omitempty" jsonschema:"Optional alias for this session (must be unique). Usable anywhere session_id is accepted."`
+	ProxyJump       string   `json:"proxy_jump,omitempty" jsonschema:"ProxyJump spec: the name/id of an existing open session (reused as the jump host, no second connection), an alias from servers.toml / ~/.ssh/config, or user@host[:port]."`
+	Mode            string   `json:"mode,omitempty" jsonschema:"Command policy: unrestricted (default), readonly (mutating tools blocked + built-in dangerous command list refused), restricted (commands must match allow regexes)."`
+	Allow           []string `json:"allow,omitempty" jsonschema:"Allowlist regexes for mode=restricted."`
+	Password        string   `json:"password,omitempty" jsonschema:"Password auth (tried after key/agent). Never logged."`
+	PrivateKey      string   `json:"private_key,omitempty" jsonschema:"Path to a private key file (~ allowed)."`
+	Passphrase      string   `json:"passphrase,omitempty" jsonschema:"Passphrase for the private key. Never logged."`
+	UseAgent        *bool    `json:"use_agent,omitempty" jsonschema:"Try the local SSH agent (SSH_AUTH_SOCK; Windows named pipe). Default true."`
+	UseSSHConfig    *bool    `json:"use_ssh_config,omitempty" jsonschema:"Resolve host/port/user/identity via ~/.ssh/config. Default true."`
+	HostKeyPolicy   string   `json:"host_key_policy,omitempty" jsonschema:"accept-new (default, uses ~/.ssh/known_hosts) or off."`
+	Cols            int      `json:"cols,omitempty" jsonschema:"PTY columns. Default 120."`
+	Rows            int      `json:"rows,omitempty" jsonschema:"PTY rows. Default 32."`
+	ConnectTimeout  int64    `json:"connect_timeout_ms,omitempty" jsonschema:"Connect timeout in milliseconds. Default 15000."`
+	InteractiveAuth *bool    `json:"interactive_auth,omitempty" jsonschema:"Surface keyboard-interactive (MFA) prompts instead of answering them with the password. When prompts arrive and mfa_answers cannot satisfy them, ssh_open returns auth_id + prompts; complete with ssh_auth_answer. Default false (legacy: password answers every prompt)."`
+	MfaAnswers      []string `json:"mfa_answers,omitempty" jsonschema:"Preloaded answers for interactive auth (e.g. a TOTP code), consumed in order across prompt rounds. Only used when interactive_auth=true."`
 }
 
 type SshOpenOut struct {
-	SessionID  string `json:"session_id"`
-	ShellKind  string `json:"shell_kind"`
-	Target     string `json:"target"`
-	AuthMethod string `json:"auth_method"`
+	SessionID  string `json:"session_id,omitempty"`
+	ShellKind  string `json:"shell_kind,omitempty"`
+	Target     string `json:"target,omitempty"`
+	AuthMethod string `json:"auth_method,omitempty"`
 	Name       string `json:"name,omitempty"`
-	Mode       string `json:"mode"`
+	Mode       string `json:"mode,omitempty"`
+	// Present instead of session_id when interactive auth needs answers.
+	AuthID  string   `json:"auth_id,omitempty"`
+	Prompts []string `json:"prompts,omitempty"`
 }
 
 type SessionParams struct {
@@ -341,6 +366,98 @@ type FileEditOut struct {
 	Context      string `json:"context"`
 }
 
+type FileMkdirParams struct {
+	SessionID string `json:"session_id"`
+	Path      string `json:"path"`
+	Parents   bool   `json:"parents,omitempty" jsonschema:"Create parent directories as needed (like mkdir -p). Default false: fails if the parent does not exist."`
+}
+
+type FileMkdirOut struct {
+	Made bool `json:"made"`
+}
+
+type FileListParams struct {
+	SessionID string `json:"session_id"`
+	Path      string `json:"path"`
+}
+
+type FileListEntry struct {
+	Name  string `json:"name"`
+	Size  int64  `json:"size"`
+	Mtime int64  `json:"mtime"`
+	IsDir bool   `json:"is_dir"`
+	Mode  string `json:"mode"`
+}
+
+type FileListOut struct {
+	Entries []FileListEntry `json:"entries"`
+}
+
+type FileStatParams struct {
+	SessionID string `json:"session_id"`
+	Path      string `json:"path"`
+}
+
+type FileStatOut struct {
+	Size  int64  `json:"size"`
+	Mtime int64  `json:"mtime"`
+	IsDir bool   `json:"is_dir"`
+	Mode  string `json:"mode"`
+}
+
+type SshKnownHostsParams struct {
+	Action string `json:"action" jsonschema:"list | remove"`
+	Host   string `json:"host,omitempty" jsonschema:"Host to remove (required for action=remove)."`
+	Port   *int   `json:"port,omitempty" jsonschema:"Port for action=remove; default 22. Listings are keyed [host]:port for non-standard ports."`
+}
+
+type SshKnownHostsOut struct {
+	Entries []KnownHostsEntry `json:"entries,omitempty"`
+	Removed int               `json:"removed,omitempty"`
+}
+
+type SshResizeParams struct {
+	SessionID string `json:"session_id"`
+	Cols      int    `json:"cols" jsonschema:"New PTY width in columns (1-1000)."`
+	Rows      int    `json:"rows" jsonschema:"New PTY height in rows (1-1000)."`
+}
+
+type SshResizeOut struct {
+	Resized bool `json:"resized"`
+}
+
+type SshForwardOpenParams struct {
+	SessionID  string `json:"session_id"`
+	Kind       string `json:"kind" jsonschema:"local (-L: listen here, target reached from the SSH server) | remote (-R: server listens, target reached from this machine) | dynamic (-D: local SOCKS5 proxy, target reached from the SSH server)."`
+	ListenHost string `json:"listen_host" jsonschema:"Address to listen on; use 127.0.0.1 to restrict to this machine. For kind=remote the SSH server binds it."`
+	ListenPort *int   `json:"listen_port,omitempty" jsonschema:"Port to listen on; 0 or omit for an OS-assigned (local/dynamic) or server-assigned (remote) port. The bound port is returned."`
+	TargetHost string `json:"target_host,omitempty" jsonschema:"Required for kind=local and kind=remote: the host to forward connections to."`
+	TargetPort *int   `json:"target_port,omitempty" jsonschema:"Required for kind=local and kind=remote."`
+}
+
+type SshForwardOpenOut struct {
+	ForwardID  string `json:"forward_id"`
+	ListenHost string `json:"listen_host"`
+	ListenPort int    `json:"listen_port"`
+}
+
+type SshForwardCloseParams struct {
+	ForwardID string `json:"forward_id"`
+}
+
+type SshForwardCloseOut struct {
+	Closed bool `json:"closed"`
+}
+
+type SshForwardListOut struct {
+	Forwards []ForwardSummary `json:"forwards"`
+}
+
+type SshAuthAnswerParams struct {
+	AuthID  string   `json:"auth_id" jsonschema:"The auth_id returned by ssh_open when interactive auth is pending."`
+	Answers []string `json:"answers" jsonschema:"Answers to the surfaced prompts, in order (e.g. the TOTP code)."`
+}
+
 // ── Shared helpers ──────────────────────────────────────────────────────────
 
 var ansiRe = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
@@ -386,6 +503,49 @@ func intOrZero(v int, d int) int {
 		return d
 	}
 	return v
+}
+
+// sftpTimeout bounds every SFTP operation: a stalled SFTP channel would
+// otherwise block a tool call forever (shell tools have timeout_ms; file
+// tools previously had nothing).
+var sftpTimeout = 30 * time.Second
+
+// sftpGuarded runs op against the session's SFTP client with a watchdog.
+// On timeout the cached client is closed and reset so the next call starts
+// fresh; the stuck goroutine leaks but cannot affect new calls.
+func sftpGuarded[Out any](s *Session, op func(*sftp.Client) (Out, error)) (Out, error) {
+	type res struct {
+		v   Out
+		err error
+	}
+	sc, err := s.SFTP()
+	if err != nil {
+		var zero Out
+		return zero, err
+	}
+	ch := make(chan res, 1)
+	go func() {
+		v, err := op(sc)
+		ch <- res{v, err}
+	}()
+	timer := time.NewTimer(sftpTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-timer.C:
+		s.sftpMu.Lock()
+		if s.sftp == sc {
+			s.sftp = nil
+		}
+		s.sftpMu.Unlock()
+		// pkg/sftp Client.Close waits for in-flight ops that can never
+		// complete; close in the background and let the fresh client take
+		// over immediately.
+		go func() { _ = sc.Close() }()
+		var zero Out
+		return zero, fmt.Errorf("sftp operation timed out after %s (session %s); SFTP subsystem was reset, retry", sftpTimeout, s.ID)
+	}
 }
 
 // checkMutation gates mutating file tools in readonly mode.
@@ -722,25 +882,85 @@ func (srv *Server) sshOpen(ctx context.Context, req *mcp.CallToolRequest, p SshO
 		Rows:           intOrZero(p.Rows, 32),
 		ConnectTimeout: time.Duration(int64Or(&p.ConnectTimeout, 15000)) * time.Millisecond,
 	}
+	if p.InteractiveAuth != nil && *p.InteractiveAuth {
+		cp.Gate = NewAuthGate(p.MfaAnswers)
+	}
 	opened, err := Open(cp, srv.sessions)
+	var pe *AuthPendingError
+	if err != nil && errors.As(err, &pe) {
+		authID := fmt.Sprintf("a%d", srv.nextAuth.Add(1))
+		srv.authMu.Lock()
+		srv.prunePendingAuthLocked()
+		srv.pendingAuth[authID] = &authPending{gate: cp.Gate, done: pe.Done(), created: time.Now()}
+		srv.authMu.Unlock()
+		return nil, SshOpenOut{AuthID: authID, Prompts: pe.Prompts}, nil
+	}
 	if err != nil {
 		return nil, SshOpenOut{}, internalErr(err)
 	}
+	return nil, srv.finishOpen(opened, p.HostKeyPolicy), nil
+}
+
+// finishOpen registers an opened session and builds the tool output.
+func (srv *Server) finishOpen(opened *Opened, policy string) SshOpenOut {
 	srv.sessions.Insert(opened.Session)
 	s := opened.Session
 	srv.audit.Log(s.ID, "ssh_open", map[string]any{
 		"target":          s.Target,
 		"auth_method":     opened.AuthMethod,
-		"host_key_policy": p.HostKeyPolicy,
+		"host_key_policy": policy,
 	})
-	return nil, SshOpenOut{
+	return SshOpenOut{
 		SessionID:  s.ID,
 		ShellKind:  s.Shell.String(),
 		Target:     s.Target,
 		AuthMethod: opened.AuthMethod,
 		Name:       s.Name,
 		Mode:       s.Mode.Label(),
-	}, nil
+	}
+}
+
+// prunePendingAuthLocked drops handshakes whose answer window has expired.
+func (srv *Server) prunePendingAuthLocked() {
+	cutoff := time.Now().Add(-authAnswerTimeout)
+	for id, p := range srv.pendingAuth {
+		if p.created.Before(cutoff) {
+			delete(srv.pendingAuth, id)
+		}
+	}
+}
+
+// sshAuthAnswer completes a pending interactive-auth open.
+func (srv *Server) sshAuthAnswer(ctx context.Context, req *mcp.CallToolRequest, p SshAuthAnswerParams) (*mcp.CallToolResult, SshOpenOut, error) {
+	srv.authMu.Lock()
+	srv.prunePendingAuthLocked()
+	pending, ok := srv.pendingAuth[p.AuthID]
+	if ok {
+		delete(srv.pendingAuth, p.AuthID)
+	}
+	srv.authMu.Unlock()
+	if !ok {
+		return nil, SshOpenOut{}, invalid(fmt.Sprintf("unknown or expired auth_id '%s' (interactive auth handshakes expire after %s)", p.AuthID, authAnswerTimeout))
+	}
+	if len(p.Answers) == 0 {
+		return nil, SshOpenOut{}, invalid("answers must not be empty")
+	}
+	select {
+	case pending.gate.answersCh <- p.Answers:
+	case <-time.After(5 * time.Second):
+		return nil, SshOpenOut{}, internalMsg("auth handshake did not accept answers")
+	}
+	select {
+	case r := <-pending.done:
+		if r.err != nil {
+			return nil, SshOpenOut{}, internalErr(r.err)
+		}
+		return nil, srv.finishOpen(r.opened, "interactive"), nil
+	case <-ctx.Done():
+		return nil, SshOpenOut{}, internalMsg("client went away while completing auth")
+	case <-time.After(authAnswerTimeout + 30*time.Second):
+		return nil, SshOpenOut{}, internalMsg("auth handshake did not complete in time")
+	}
 }
 
 // ── ssh_close / ssh_list ────────────────────────────────────────────────────
@@ -1109,12 +1329,13 @@ func (srv *Server) sshExpect(ctx context.Context, req *mcp.CallToolRequest, p Ss
 	for {
 		hay := haystack()
 		if loc := re.FindStringSubmatchIndex(hay); loc != nil {
+			// loc[0:2] is the whole match; capture groups start at index 2.
 			groups := []string{}
-			for i := 1; i < len(loc); i += 2 {
+			for i := 2; i+1 < len(loc); i += 2 {
 				if loc[i] < 0 {
 					groups = append(groups, "")
 				} else {
-					groups = append(groups, hay[loc[i-1]:loc[i]])
+					groups = append(groups, hay[loc[i]:loc[i+1]])
 				}
 			}
 			text := hay
@@ -1201,41 +1422,43 @@ func (srv *Server) fileRead(ctx context.Context, req *mcp.CallToolRequest, p Fil
 	if err != nil {
 		return nil, FileReadOut{}, err
 	}
-	sc, err := s.SFTP()
-	if err != nil {
-		return nil, FileReadOut{}, internalErr(err)
-	}
-	real := realPath(sc, p.Path)
-	fi, err := sc.Stat(real)
-	if err != nil {
-		return nil, FileReadOut{}, invalid(fmt.Sprintf("cannot stat %s: %v", real, err))
-	}
-	fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
-	f, err := sc.Open(real)
-	if err != nil {
-		return nil, FileReadOut{}, internalErr(err)
-	}
-	defer f.Close()
-	limit := int64Or(&p.Limit, 262144)
-	buf := make([]byte, limit)
-	got := int64(0)
-	for got < limit {
-		n, err := f.ReadAt(buf[got:limit], p.Offset+got)
-		got += int64(n)
+	out, err := sftpGuarded(s, func(sc *sftp.Client) (FileReadOut, error) {
+		real := realPath(sc, p.Path)
+		fi, err := sc.Stat(real)
 		if err != nil {
-			break
+			return FileReadOut{}, invalid(fmt.Sprintf("cannot stat %s: %v", real, err))
 		}
+		fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
+		f, err := sc.Open(real)
+		if err != nil {
+			return FileReadOut{}, internalErr(err)
+		}
+		defer f.Close()
+		limit := int64Or(&p.Limit, 262144)
+		buf := make([]byte, limit)
+		got := int64(0)
+		for got < limit {
+			n, err := f.ReadAt(buf[got:limit], p.Offset+got)
+			got += int64(n)
+			if err != nil {
+				break
+			}
+		}
+		content := buf[:got]
+		if !utf8.Valid(content) {
+			return FileReadOut{}, invalid(fmt.Sprintf("%s is not valid UTF-8 (binary file); use ssh_download", real))
+		}
+		s.Coverage(real).Record(uint64(p.Offset), uint64(p.Offset)+uint64(got), fp)
+		return FileReadOut{
+			Content: string(content),
+			Size:    int64(fp.Size),
+			EOF:     p.Offset+got >= int64(fp.Size),
+		}, nil
+	})
+	if err != nil {
+		return nil, FileReadOut{}, err
 	}
-	content := buf[:got]
-	if !utf8.Valid(content) {
-		return nil, FileReadOut{}, invalid(fmt.Sprintf("%s is not valid UTF-8 (binary file); use ssh_download", real))
-	}
-	s.Coverage(real).Record(uint64(p.Offset), uint64(p.Offset)+uint64(got), fp)
-	return nil, FileReadOut{
-		Content: string(content),
-		Size:    int64(fp.Size),
-		EOF:     p.Offset+got >= int64(fp.Size),
-	}, nil
+	return nil, out, nil
 }
 
 func (srv *Server) fileWrite(ctx context.Context, req *mcp.CallToolRequest, p FileWriteParams) (*mcp.CallToolResult, FileWriteOut, error) {
@@ -1254,48 +1477,51 @@ func (srv *Server) fileWrite(ctx context.Context, req *mcp.CallToolRequest, p Fi
 	default:
 		return nil, FileWriteOut{}, invalid(fmt.Sprintf("mode must be \"overwrite\" or \"append\", got '%s'", p.Mode))
 	}
-	sc, err := s.SFTP()
-	if err != nil {
-		return nil, FileWriteOut{}, internalErr(err)
-	}
-	real := realPath(sc, p.Path)
-	pathLock := s.WriteLockFor(real)
-	pathLock.Lock()
-	defer pathLock.Unlock()
-	if overwrite {
-		if fi, err := sc.Stat(real); err == nil {
-			if fi.IsDir() {
-				return nil, FileWriteOut{}, invalid(fmt.Sprintf("%s is a directory; specify a full file path", real))
-			}
-			fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
-			if fp.Size > 0 {
-				if err := guardCheck(s, real, fp, "file_write"); err != nil {
-					return nil, FileWriteOut{}, err
+	out, err := sftpGuarded(s, func(sc *sftp.Client) (FileWriteOut, error) {
+		real := realPath(sc, p.Path)
+		pathLock := s.WriteLockFor(real)
+		pathLock.Lock()
+		defer pathLock.Unlock()
+		if overwrite {
+			if fi, err := sc.Stat(real); err == nil {
+				if fi.IsDir() {
+					return FileWriteOut{}, invalid(fmt.Sprintf("%s is a directory; specify a full file path", real))
+				}
+				fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
+				if fp.Size > 0 {
+					if err := guardCheck(s, real, fp, "file_write"); err != nil {
+						return FileWriteOut{}, err
+					}
 				}
 			}
 		}
-	}
-	var f *sftp.File
-	if overwrite {
-		f, err = sc.Create(real)
-		if err != nil {
-			return nil, FileWriteOut{}, createError(err, real)
+		var f *sftp.File
+		var err error
+		if overwrite {
+			f, err = sc.Create(real)
+			if err != nil {
+				return FileWriteOut{}, createError(err, real)
+			}
+		} else {
+			// CREAT|APPEND|WRITE: create-if-missing, writes forced to end.
+			f, err = sc.OpenFile(real, os.O_CREATE|os.O_APPEND|os.O_WRONLY)
+			if err != nil {
+				return FileWriteOut{}, createError(err, real)
+			}
 		}
-	} else {
-		// CREAT|APPEND|WRITE: create-if-missing, writes forced to end.
-		f, err = sc.OpenFile(real, os.O_CREATE|os.O_APPEND|os.O_WRONLY)
-		if err != nil {
-			return nil, FileWriteOut{}, createError(err, real)
+		if _, err := f.Write([]byte(p.Content)); err != nil {
+			f.Close()
+			return FileWriteOut{}, internalErr(err)
 		}
-	}
-	if _, err := f.Write([]byte(p.Content)); err != nil {
+		_ = f.Sync()
 		f.Close()
-		return nil, FileWriteOut{}, internalErr(err)
+		srv.audit.Log(s.ID, "file_write", map[string]any{"path": real, "mode": p.Mode, "bytes": len(p.Content)})
+		return FileWriteOut{BytesWritten: int64(len(p.Content))}, nil
+	})
+	if err != nil {
+		return nil, FileWriteOut{}, err
 	}
-	_ = f.Sync()
-	f.Close()
-	srv.audit.Log(s.ID, "file_write", map[string]any{"path": real, "mode": p.Mode, "bytes": len(p.Content)})
-	return nil, FileWriteOut{BytesWritten: int64(len(p.Content))}, nil
+	return nil, out, nil
 }
 
 // readSFTPFile reads a remote file whole via SFTP.
@@ -1306,6 +1532,98 @@ func readSFTPFile(sc *sftp.Client, path string) ([]byte, error) {
 	}
 	defer f.Close()
 	return io.ReadAll(f)
+}
+
+func (srv *Server) fileMkdir(ctx context.Context, req *mcp.CallToolRequest, p FileMkdirParams) (*mcp.CallToolResult, FileMkdirOut, error) {
+	s, err := srv.liveSession(p.SessionID)
+	if err != nil {
+		return nil, FileMkdirOut{}, err
+	}
+	if err := checkMutation(s, "file_mkdir"); err != nil {
+		return nil, FileMkdirOut{}, err
+	}
+	out, err := sftpGuarded(s, func(sc *sftp.Client) (FileMkdirOut, error) {
+		real := realPath(sc, p.Path)
+		if fi, err := sc.Stat(real); err == nil && fi.IsDir() {
+			return FileMkdirOut{Made: false}, nil // already exists: idempotent
+		}
+		if p.Parents {
+			if err := sc.MkdirAll(real); err != nil {
+				return FileMkdirOut{}, createError(err, real)
+			}
+		} else {
+			if err := sc.Mkdir(real); err != nil {
+				return FileMkdirOut{}, createError(err, real)
+			}
+		}
+		srv.audit.Log(s.ID, "file_mkdir", map[string]any{"path": real, "parents": p.Parents})
+		return FileMkdirOut{Made: true}, nil
+	})
+	if err != nil {
+		return nil, FileMkdirOut{}, err
+	}
+	return nil, out, nil
+}
+
+func (srv *Server) fileList(ctx context.Context, req *mcp.CallToolRequest, p FileListParams) (*mcp.CallToolResult, FileListOut, error) {
+	s, err := srv.liveSession(p.SessionID)
+	if err != nil {
+		return nil, FileListOut{}, err
+	}
+	out, err := sftpGuarded(s, func(sc *sftp.Client) (FileListOut, error) {
+		real := realPath(sc, p.Path)
+		fi, err := sc.Stat(real)
+		if err != nil {
+			return FileListOut{}, invalid(fmt.Sprintf("cannot stat %s: %v", real, err))
+		}
+		if !fi.IsDir() {
+			return FileListOut{}, invalid(fmt.Sprintf("%s is not a directory", real))
+		}
+		infos, err := sc.ReadDir(real)
+		if err != nil {
+			return FileListOut{}, internalErr(err)
+		}
+		entries := make([]FileListEntry, 0, len(infos))
+		for _, info := range infos {
+			entries = append(entries, FileListEntry{
+				Name:  info.Name(),
+				Size:  info.Size(),
+				Mtime: info.ModTime().Unix(),
+				IsDir: info.IsDir(),
+				Mode:  info.Mode().String(),
+			})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+		return FileListOut{Entries: entries}, nil
+	})
+	if err != nil {
+		return nil, FileListOut{}, err
+	}
+	return nil, out, nil
+}
+
+func (srv *Server) fileStat(ctx context.Context, req *mcp.CallToolRequest, p FileStatParams) (*mcp.CallToolResult, FileStatOut, error) {
+	s, err := srv.liveSession(p.SessionID)
+	if err != nil {
+		return nil, FileStatOut{}, err
+	}
+	out, err := sftpGuarded(s, func(sc *sftp.Client) (FileStatOut, error) {
+		real := realPath(sc, p.Path)
+		fi, err := sc.Stat(real)
+		if err != nil {
+			return FileStatOut{}, invalid(fmt.Sprintf("cannot stat %s: %v", real, err))
+		}
+		return FileStatOut{
+			Size:  fi.Size(),
+			Mtime: fi.ModTime().Unix(),
+			IsDir: fi.IsDir(),
+			Mode:  fi.Mode().String(),
+		}, nil
+	})
+	if err != nil {
+		return nil, FileStatOut{}, err
+	}
+	return nil, out, nil
 }
 
 // createError wraps SFTP create/open failures: name the missing parent
@@ -1336,97 +1654,99 @@ func (srv *Server) fileEdit(ctx context.Context, req *mcp.CallToolRequest, p Fil
 	if err := checkMutation(s, "file_edit"); err != nil {
 		return nil, FileEditOut{}, err
 	}
-	sc, err := s.SFTP()
-	if err != nil {
-		return nil, FileEditOut{}, internalErr(err)
-	}
-	real := realPath(sc, p.Path)
-	pathLock := s.WriteLockFor(real)
-	pathLock.Lock()
-	defer pathLock.Unlock()
-	fi, err := sc.Stat(real)
-	if err != nil {
-		return nil, FileEditOut{}, invalid(fmt.Sprintf("cannot stat %s: %v", real, err))
-	}
-	fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
-	if fp.Size > 16*1024*1024 {
-		return nil, FileEditOut{}, invalid(fmt.Sprintf("%s is too large for file_edit (16 MiB cap); use ssh_shell with sed instead", real))
-	}
-	data, err := readSFTPFile(sc, real)
-	if err != nil {
-		return nil, FileEditOut{}, internalErr(err)
-	}
-	if !utf8.Valid(data) {
-		return nil, FileEditOut{}, invalid(fmt.Sprintf("%s is not valid UTF-8; file_edit is text-only", real))
-	}
-	content := string(data)
-	var matches []int
-	for i := 0; i+len(p.OldString) <= len(content); {
-		j := strings.Index(content[i:], p.OldString)
-		if j < 0 {
-			break
+	out, err := sftpGuarded(s, func(sc *sftp.Client) (FileEditOut, error) {
+		real := realPath(sc, p.Path)
+		pathLock := s.WriteLockFor(real)
+		pathLock.Lock()
+		defer pathLock.Unlock()
+		fi, err := sc.Stat(real)
+		if err != nil {
+			return FileEditOut{}, invalid(fmt.Sprintf("cannot stat %s: %v", real, err))
 		}
-		matches = append(matches, i+j)
-		i = i + j + 1
-	}
-	if len(matches) == 0 {
-		return nil, FileEditOut{}, invalid(fmt.Sprintf("old_string not found in %s", real))
-	}
-	if len(matches) > 1 && !p.ReplaceAll {
-		return nil, FileEditOut{}, invalid(fmt.Sprintf("old_string matches %d times in %s; pass replace_all=true or include more surrounding context", len(matches), real))
-	}
-	// Read-before-write guard: matched byte ranges must be read-covered
-	// under the current fingerprint; replace_all = full-file coverage.
-	cov := s.Coverage(real)
-	var missing []interval
-	if p.ReplaceAll {
-		missing = cov.Missing(interval{0, fp.Size, fp}, fp)
-	} else {
-		for _, i := range matches {
-			missing = append(missing, cov.Missing(interval{uint64(i), uint64(i + len(p.OldString)), fp}, fp)...)
+		fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
+		if fp.Size > 16*1024*1024 {
+			return FileEditOut{}, invalid(fmt.Sprintf("%s is too large for file_edit (16 MiB cap); use ssh_shell with sed instead", real))
 		}
-	}
-	if len(missing) > 0 {
-		ranges := make([]string, len(missing))
-		for i, g := range missing {
-			ranges[i] = fmt.Sprintf("[%d, %d)", g.start, g.end)
+		data, err := readSFTPFile(sc, real)
+		if err != nil {
+			return FileEditOut{}, internalErr(err)
 		}
-		return nil, FileEditOut{}, invalid(fmt.Sprintf("file_edit denied: matched region of %s not covered by prior file_read (missing %s) or changed since read; read the region you intend to edit first", real, strings.Join(ranges, ", ")))
-	}
-	first := matches[0]
-	var newContent string
-	if p.ReplaceAll {
-		newContent = strings.ReplaceAll(content, p.OldString, p.NewString)
-	} else {
-		newContent = strings.Replace(content, p.OldString, p.NewString, 1)
-	}
-	f, err := sc.Create(real)
-	if err != nil {
-		return nil, FileEditOut{}, createError(err, real)
-	}
-	if _, err := f.Write([]byte(newContent)); err != nil {
+		if !utf8.Valid(data) {
+			return FileEditOut{}, invalid(fmt.Sprintf("%s is not valid UTF-8; file_edit is text-only", real))
+		}
+		content := string(data)
+		var matches []int
+		for i := 0; i+len(p.OldString) <= len(content); {
+			j := strings.Index(content[i:], p.OldString)
+			if j < 0 {
+				break
+			}
+			matches = append(matches, i+j)
+			i = i + j + 1
+		}
+		if len(matches) == 0 {
+			return FileEditOut{}, invalid(fmt.Sprintf("old_string not found in %s", real))
+		}
+		if len(matches) > 1 && !p.ReplaceAll {
+			return FileEditOut{}, invalid(fmt.Sprintf("old_string matches %d times in %s; pass replace_all=true or include more surrounding context", len(matches), real))
+		}
+		// Read-before-write guard: matched byte ranges must be read-covered
+		// under the current fingerprint; replace_all = full-file coverage.
+		cov := s.Coverage(real)
+		var missing []interval
+		if p.ReplaceAll {
+			missing = cov.Missing(interval{0, fp.Size, fp}, fp)
+		} else {
+			for _, i := range matches {
+				missing = append(missing, cov.Missing(interval{uint64(i), uint64(i + len(p.OldString)), fp}, fp)...)
+			}
+		}
+		if len(missing) > 0 {
+			ranges := make([]string, len(missing))
+			for i, g := range missing {
+				ranges[i] = fmt.Sprintf("[%d, %d)", g.start, g.end)
+			}
+			return FileEditOut{}, invalid(fmt.Sprintf("file_edit denied: matched region of %s not covered by prior file_read (missing %s) or changed since read; read the region you intend to edit first", real, strings.Join(ranges, ", ")))
+		}
+		first := matches[0]
+		var newContent string
+		if p.ReplaceAll {
+			newContent = strings.ReplaceAll(content, p.OldString, p.NewString)
+		} else {
+			newContent = strings.Replace(content, p.OldString, p.NewString, 1)
+		}
+		f, err := sc.Create(real)
+		if err != nil {
+			return FileEditOut{}, createError(err, real)
+		}
+		if _, err := f.Write([]byte(newContent)); err != nil {
+			f.Close()
+			return FileEditOut{}, internalErr(err)
+		}
+		_ = f.Sync()
 		f.Close()
-		return nil, FileEditOut{}, internalErr(err)
+		// Context: ±2 lines around the first replacement in the NEW content.
+		lines := strings.Split(newContent, "\n")
+		hitLine := len(strings.Split(newContent[:first], "\n")) - 1
+		if hitLine < 0 {
+			hitLine = 0
+		}
+		lo := hitLine - 2
+		if lo < 0 {
+			lo = 0
+		}
+		hi := hitLine + 3
+		if hi > len(lines) {
+			hi = len(lines)
+		}
+		ctxLines := strings.Join(lines[lo:hi], "\n")
+		srv.audit.Log(s.ID, "file_edit", map[string]any{"path": real, "replacements": len(matches), "replace_all": p.ReplaceAll})
+		return FileEditOut{Replacements: int64(len(matches)), Context: ctxLines}, nil
+	})
+	if err != nil {
+		return nil, FileEditOut{}, err
 	}
-	_ = f.Sync()
-	f.Close()
-	// Context: ±2 lines around the first replacement in the NEW content.
-	lines := strings.Split(newContent, "\n")
-	hitLine := len(strings.Split(newContent[:first], "\n")) - 1
-	if hitLine < 0 {
-		hitLine = 0
-	}
-	lo := hitLine - 2
-	if lo < 0 {
-		lo = 0
-	}
-	hi := hitLine + 3
-	if hi > len(lines) {
-		hi = len(lines)
-	}
-	ctxLines := strings.Join(lines[lo:hi], "\n")
-	srv.audit.Log(s.ID, "file_edit", map[string]any{"path": real, "replacements": len(matches), "replace_all": p.ReplaceAll})
-	return nil, FileEditOut{Replacements: int64(len(matches)), Context: ctxLines}, nil
+	return nil, out, nil
 }
 
 func (srv *Server) sshUpload(ctx context.Context, req *mcp.CallToolRequest, p TransferParams) (*mcp.CallToolResult, TransferOut, error) {
@@ -1437,41 +1757,43 @@ func (srv *Server) sshUpload(ctx context.Context, req *mcp.CallToolRequest, p Tr
 	if err := checkMutation(s, "ssh_upload"); err != nil {
 		return nil, TransferOut{}, err
 	}
-	sc, err := s.SFTP()
-	if err != nil {
-		return nil, TransferOut{}, internalErr(err)
-	}
-	real := realPath(sc, p.RemotePath)
-	pathLock := s.WriteLockFor(real)
-	pathLock.Lock()
-	defer pathLock.Unlock()
-	if fi, err := sc.Stat(real); err == nil {
-		if fi.IsDir() {
-			return nil, TransferOut{}, invalid(fmt.Sprintf("%s is a directory; specify a full file path", real))
-		}
-		fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
-		if fp.Size > 0 {
-			if err := guardCheck(s, real, fp, "ssh_upload"); err != nil {
-				return nil, TransferOut{}, err
+	out, err := sftpGuarded(s, func(sc *sftp.Client) (TransferOut, error) {
+		real := realPath(sc, p.RemotePath)
+		pathLock := s.WriteLockFor(real)
+		pathLock.Lock()
+		defer pathLock.Unlock()
+		if fi, err := sc.Stat(real); err == nil {
+			if fi.IsDir() {
+				return TransferOut{}, invalid(fmt.Sprintf("%s is a directory; specify a full file path", real))
+			}
+			fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
+			if fp.Size > 0 {
+				if err := guardCheck(s, real, fp, "ssh_upload"); err != nil {
+					return TransferOut{}, err
+				}
 			}
 		}
-	}
-	local, err := os.Open(p.LocalPath)
+		local, err := os.Open(p.LocalPath)
+		if err != nil {
+			return TransferOut{}, invalid(fmt.Sprintf("cannot open local file %s: %v", p.LocalPath, err))
+		}
+		defer local.Close()
+		remote, err := sc.Create(real)
+		if err != nil {
+			return TransferOut{}, createError(err, real)
+		}
+		bytes, err := io.Copy(remote, local)
+		remote.Close()
+		if err != nil {
+			return TransferOut{}, internalErr(err)
+		}
+		srv.audit.Log(s.ID, "ssh_upload", map[string]any{"local_path": p.LocalPath, "remote_path": real, "bytes": bytes})
+		return TransferOut{Bytes: bytes}, nil
+	})
 	if err != nil {
-		return nil, TransferOut{}, invalid(fmt.Sprintf("cannot open local file %s: %v", p.LocalPath, err))
+		return nil, TransferOut{}, err
 	}
-	defer local.Close()
-	remote, err := sc.Create(real)
-	if err != nil {
-		return nil, TransferOut{}, createError(err, real)
-	}
-	bytes, err := io.Copy(remote, local)
-	remote.Close()
-	if err != nil {
-		return nil, TransferOut{}, internalErr(err)
-	}
-	srv.audit.Log(s.ID, "ssh_upload", map[string]any{"local_path": p.LocalPath, "remote_path": real, "bytes": bytes})
-	return nil, TransferOut{Bytes: bytes}, nil
+	return nil, out, nil
 }
 
 func (srv *Server) sshDownload(ctx context.Context, req *mcp.CallToolRequest, p TransferParams) (*mcp.CallToolResult, TransferOut, error) {
@@ -1479,27 +1801,29 @@ func (srv *Server) sshDownload(ctx context.Context, req *mcp.CallToolRequest, p 
 	if err != nil {
 		return nil, TransferOut{}, err
 	}
-	sc, err := s.SFTP()
+	out, err := sftpGuarded(s, func(sc *sftp.Client) (TransferOut, error) {
+		real := realPath(sc, p.RemotePath)
+		remote, err := sc.Open(real)
+		if err != nil {
+			return TransferOut{}, internalErr(err)
+		}
+		defer remote.Close()
+		local, err := os.Create(p.LocalPath)
+		if err != nil {
+			return TransferOut{}, invalid(fmt.Sprintf("cannot create local file %s: %v", p.LocalPath, err))
+		}
+		bytes, err := io.Copy(local, remote)
+		local.Close()
+		if err != nil {
+			return TransferOut{}, internalErr(err)
+		}
+		srv.audit.Log(s.ID, "ssh_download", map[string]any{"remote_path": real, "local_path": p.LocalPath, "bytes": bytes})
+		return TransferOut{Bytes: bytes}, nil
+	})
 	if err != nil {
-		return nil, TransferOut{}, internalErr(err)
+		return nil, TransferOut{}, err
 	}
-	real := realPath(sc, p.RemotePath)
-	remote, err := sc.Open(real)
-	if err != nil {
-		return nil, TransferOut{}, internalErr(err)
-	}
-	defer remote.Close()
-	local, err := os.Create(p.LocalPath)
-	if err != nil {
-		return nil, TransferOut{}, invalid(fmt.Sprintf("cannot create local file %s: %v", p.LocalPath, err))
-	}
-	bytes, err := io.Copy(local, remote)
-	local.Close()
-	if err != nil {
-		return nil, TransferOut{}, internalErr(err)
-	}
-	srv.audit.Log(s.ID, "ssh_download", map[string]any{"remote_path": real, "local_path": p.LocalPath, "bytes": bytes})
-	return nil, TransferOut{Bytes: bytes}, nil
+	return nil, out, nil
 }
 
 func (srv *Server) sshCopy(ctx context.Context, req *mcp.CallToolRequest, p SshCopyParams) (*mcp.CallToolResult, TransferOut, error) {
@@ -1515,100 +1839,221 @@ func (srv *Server) sshCopy(ctx context.Context, req *mcp.CallToolRequest, p SshC
 		return nil, TransferOut{}, err
 	}
 	if from.ID == to.ID {
-		sc, err := from.SFTP()
+		out, err := sftpGuarded(from, func(sc *sftp.Client) (TransferOut, error) {
+			realFrom := realPath(sc, p.FromPath)
+			realTo := realPath(sc, p.ToPath)
+			if realFrom == realTo {
+				return TransferOut{}, invalid(fmt.Sprintf("%s and %s are the same file; refusing to copy", realFrom, realTo))
+			}
+			// Hardlinks share an inode across different paths.
+			if a, b := devInode(from, realFrom), devInode(from, realTo); a != "" && a == b {
+				return TransferOut{}, invalid(fmt.Sprintf("%s and %s are the same file (hardlink); refusing to copy", realFrom, realTo))
+			}
+			pathLock := to.WriteLockFor(realTo)
+			pathLock.Lock()
+			defer pathLock.Unlock()
+			if fi, err := sc.Stat(realTo); err == nil {
+				if fi.IsDir() {
+					return TransferOut{}, invalid(fmt.Sprintf("%s is a directory; specify a full file path", realTo))
+				}
+				fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
+				if fp.Size > 0 {
+					if err := guardCheck(to, realTo, fp, "ssh_copy"); err != nil {
+						return TransferOut{}, err
+					}
+				}
+			}
+			src, err := sc.Open(realFrom)
+			if err != nil {
+				return TransferOut{}, internalErr(err)
+			}
+			defer src.Close()
+			dst, err := sc.Create(realTo)
+			if err != nil {
+				return TransferOut{}, createError(err, realTo)
+			}
+			bytes, err := io.Copy(dst, src)
+			dst.Close()
+			if err != nil {
+				return TransferOut{}, internalErr(err)
+			}
+			srv.audit.Log(from.ID, "ssh_copy", map[string]any{"from": realFrom, "to": realTo, "bytes": bytes})
+			return TransferOut{Bytes: bytes}, nil
+		})
 		if err != nil {
-			return nil, TransferOut{}, internalErr(err)
+			return nil, TransferOut{}, err
 		}
-		realFrom := realPath(sc, p.FromPath)
-		realTo := realPath(sc, p.ToPath)
-		if realFrom == realTo {
-			return nil, TransferOut{}, invalid(fmt.Sprintf("%s and %s are the same file; refusing to copy", realFrom, realTo))
+		return nil, out, nil
+	}
+
+	// Different sessions: two independent SFTP clients, no shared locks.
+	out, err := sftpGuarded(from, func(scFrom *sftp.Client) (TransferOut, error) {
+		scTo, err := to.SFTP()
+		if err != nil {
+			return TransferOut{}, internalErr(err)
 		}
-		// Hardlinks share an inode across different paths.
-		if a, b := devInode(from, realFrom), devInode(from, realTo); a != "" && a == b {
-			return nil, TransferOut{}, invalid(fmt.Sprintf("%s and %s are the same file (hardlink); refusing to copy", realFrom, realTo))
+		realFrom := realPath(scFrom, p.FromPath)
+		realTo := realPath(scTo, p.ToPath)
+		if from.Target == to.Target && realFrom == realTo {
+			return TransferOut{}, invalid(fmt.Sprintf("%s and %s are the same file; refusing to copy", realFrom, realTo))
+		}
+		if from.Target == to.Target {
+			if a, b := devInode(from, realFrom), devInode(to, realTo); a != "" && a == b {
+				return TransferOut{}, invalid(fmt.Sprintf("%s and %s are the same file (hardlink); refusing to copy", realFrom, realTo))
+			}
 		}
 		pathLock := to.WriteLockFor(realTo)
 		pathLock.Lock()
 		defer pathLock.Unlock()
-		if fi, err := sc.Stat(realTo); err == nil {
+		if fi, err := scTo.Stat(realTo); err == nil {
 			if fi.IsDir() {
-				return nil, TransferOut{}, invalid(fmt.Sprintf("%s is a directory; specify a full file path", realTo))
+				return TransferOut{}, invalid(fmt.Sprintf("%s is a directory; specify a full file path", realTo))
 			}
 			fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
 			if fp.Size > 0 {
 				if err := guardCheck(to, realTo, fp, "ssh_copy"); err != nil {
-					return nil, TransferOut{}, err
+					return TransferOut{}, err
 				}
 			}
 		}
-		src, err := sc.Open(realFrom)
+		src, err := scFrom.Open(realFrom)
 		if err != nil {
-			return nil, TransferOut{}, internalErr(err)
+			return TransferOut{}, internalErr(err)
 		}
 		defer src.Close()
-		dst, err := sc.Create(realTo)
+		dst, err := scTo.Create(realTo)
 		if err != nil {
-			return nil, TransferOut{}, createError(err, realTo)
+			return TransferOut{}, createError(err, realTo)
 		}
 		bytes, err := io.Copy(dst, src)
 		dst.Close()
 		if err != nil {
-			return nil, TransferOut{}, internalErr(err)
+			return TransferOut{}, internalErr(err)
 		}
-		srv.audit.Log(from.ID, "ssh_copy", map[string]any{"from": realFrom, "to": realTo, "bytes": bytes})
-		return nil, TransferOut{Bytes: bytes}, nil
+		srv.audit.Log(from.ID, "ssh_copy", map[string]any{"from": realFrom, "to_session": to.ID, "to": realTo, "bytes": bytes})
+		return TransferOut{Bytes: bytes}, nil
+	})
+	if err != nil {
+		return nil, TransferOut{}, err
 	}
+	return nil, out, nil
+}
 
-	// Different sessions: two independent SFTP clients, no shared locks.
-	scFrom, err := from.SFTP()
+// ── port forwards ───────────────────────────────────────────────────────────
+
+func (srv *Server) sshForwardOpen(ctx context.Context, req *mcp.CallToolRequest, p SshForwardOpenParams) (*mcp.CallToolResult, SshForwardOpenOut, error) {
+	s, err := srv.liveSession(p.SessionID)
 	if err != nil {
-		return nil, TransferOut{}, internalErr(err)
+		return nil, SshForwardOpenOut{}, err
 	}
-	scTo, err := to.SFTP()
-	if err != nil {
-		return nil, TransferOut{}, internalErr(err)
+	listenPort := 0
+	if p.ListenPort != nil {
+		listenPort = *p.ListenPort
 	}
-	realFrom := realPath(scFrom, p.FromPath)
-	realTo := realPath(scTo, p.ToPath)
-	if from.Target == to.Target && realFrom == realTo {
-		return nil, TransferOut{}, invalid(fmt.Sprintf("%s and %s are the same file; refusing to copy", realFrom, realTo))
-	}
-	if from.Target == to.Target {
-		if a, b := devInode(from, realFrom), devInode(to, realTo); a != "" && a == b {
-			return nil, TransferOut{}, invalid(fmt.Sprintf("%s and %s are the same file (hardlink); refusing to copy", realFrom, realTo))
+	var target string
+	switch p.Kind {
+	case "local", "remote":
+		if p.TargetHost == "" || p.TargetPort == nil {
+			return nil, SshForwardOpenOut{}, invalid(fmt.Sprintf("kind=%s requires target_host and target_port", p.Kind))
 		}
+		target = net.JoinHostPort(p.TargetHost, strconv.Itoa(*p.TargetPort))
+	case "dynamic":
+		// SOCKS5 carries the per-connection target.
+	default:
+		return nil, SshForwardOpenOut{}, invalid(fmt.Sprintf("kind must be local|remote|dynamic, got '%s'", p.Kind))
 	}
-	pathLock := to.WriteLockFor(realTo)
-	pathLock.Lock()
-	defer pathLock.Unlock()
-	if fi, err := scTo.Stat(realTo); err == nil {
-		if fi.IsDir() {
-			return nil, TransferOut{}, invalid(fmt.Sprintf("%s is a directory; specify a full file path", realTo))
+	if p.ListenHost == "" {
+		p.ListenHost = "127.0.0.1"
+	}
+	f, err := srv.openForward(s, p.Kind, p.ListenHost, listenPort, target)
+	if err != nil {
+		return nil, SshForwardOpenOut{}, internalErr(err)
+	}
+	host, portStr, err := net.SplitHostPort(f.listen.Addr().String())
+	if err != nil {
+		host, portStr = p.ListenHost, strconv.Itoa(listenPort)
+	}
+	boundPort, _ := strconv.Atoi(portStr)
+	srv.audit.Log(s.ID, "ssh_forward_open", map[string]any{"kind": p.Kind, "listen": net.JoinHostPort(host, portStr), "target": target})
+	return nil, SshForwardOpenOut{ForwardID: f.id, ListenHost: host, ListenPort: boundPort}, nil
+}
+
+func (srv *Server) sshForwardClose(ctx context.Context, req *mcp.CallToolRequest, p SshForwardCloseParams) (*mcp.CallToolResult, SshForwardCloseOut, error) {
+	if !srv.closeForwardByID(p.ForwardID) {
+		return nil, SshForwardCloseOut{}, invalid(fmt.Sprintf("unknown forward '%s'", p.ForwardID))
+	}
+	srv.audit.Log("config", "ssh_forward_close", map[string]any{"forward_id": p.ForwardID})
+	return nil, SshForwardCloseOut{Closed: true}, nil
+}
+
+func (srv *Server) sshForwardList(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, SshForwardListOut, error) {
+	srv.forwardsMu.Lock()
+	out := make([]ForwardSummary, 0, len(srv.forwards))
+	for _, f := range srv.forwards {
+		host, portStr, err := net.SplitHostPort(f.listen.Addr().String())
+		if err != nil {
+			host, portStr = "", "0"
 		}
-		fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
-		if fp.Size > 0 {
-			if err := guardCheck(to, realTo, fp, "ssh_copy"); err != nil {
-				return nil, TransferOut{}, err
-			}
+		port, _ := strconv.Atoi(portStr)
+		out = append(out, ForwardSummary{
+			ForwardID:  f.id,
+			SessionID:  f.sessionID,
+			Kind:       f.kind,
+			ListenHost: host,
+			ListenPort: port,
+			Target:     f.target,
+		})
+	}
+	srv.forwardsMu.Unlock()
+	return nil, SshForwardListOut{Forwards: out}, nil
+}
+
+// ── known_hosts ─────────────────────────────────────────────────────────────
+
+func (srv *Server) sshResize(ctx context.Context, req *mcp.CallToolRequest, p SshResizeParams) (*mcp.CallToolResult, SshResizeOut, error) {
+	s, err := srv.liveSession(p.SessionID)
+	if err != nil {
+		return nil, SshResizeOut{}, err
+	}
+	if p.Cols < 1 || p.Cols > 1000 || p.Rows < 1 || p.Rows > 1000 {
+		return nil, SshResizeOut{}, invalid(fmt.Sprintf("cols and rows must be between 1 and 1000, got %dx%d", p.Cols, p.Rows))
+	}
+	if err := s.Channel.WindowChange(p.Rows, p.Cols); err != nil {
+		return nil, SshResizeOut{}, internalErr(err)
+	}
+	s.Shared.Resize(p.Rows, p.Cols)
+	srv.audit.Log(s.ID, "ssh_resize", map[string]any{"cols": p.Cols, "rows": p.Rows})
+	return nil, SshResizeOut{Resized: true}, nil
+}
+
+func (srv *Server) sshKnownHosts(ctx context.Context, req *mcp.CallToolRequest, p SshKnownHostsParams) (*mcp.CallToolResult, SshKnownHostsOut, error) {
+	switch p.Action {
+	case "list":
+		entries, err := ListKnownHosts()
+		if err != nil {
+			return nil, SshKnownHostsOut{}, internalErr(err)
 		}
+		if entries == nil {
+			entries = []KnownHostsEntry{}
+		}
+		return nil, SshKnownHostsOut{Entries: entries}, nil
+	case "remove":
+		if p.Host == "" {
+			return nil, SshKnownHostsOut{}, invalid("host is required for action=remove")
+		}
+		port := 22
+		if p.Port != nil {
+			port = *p.Port
+		}
+		n, err := RemoveKnownHost(p.Host, port)
+		if err != nil {
+			return nil, SshKnownHostsOut{}, internalErr(err)
+		}
+		srv.audit.Log("config", "ssh_known_hosts", map[string]any{"action": "remove", "host": p.Host, "port": port, "removed": n})
+		return nil, SshKnownHostsOut{Removed: n}, nil
+	default:
+		return nil, SshKnownHostsOut{}, invalid(fmt.Sprintf("action must be \"list\" or \"remove\", got '%s'", p.Action))
 	}
-	src, err := scFrom.Open(realFrom)
-	if err != nil {
-		return nil, TransferOut{}, internalErr(err)
-	}
-	defer src.Close()
-	dst, err := scTo.Create(realTo)
-	if err != nil {
-		return nil, TransferOut{}, createError(err, realTo)
-	}
-	bytes, err := io.Copy(dst, src)
-	dst.Close()
-	if err != nil {
-		return nil, TransferOut{}, internalErr(err)
-	}
-	srv.audit.Log(from.ID, "ssh_copy", map[string]any{"from": realFrom, "to_session": to.ID, "to": realTo, "bytes": bytes})
-	return nil, TransferOut{Bytes: bytes}, nil
 }
 
 // ── registration ────────────────────────────────────────────────────────────
@@ -1750,4 +2195,40 @@ func RegisterTools(s *mcp.Server, srv *Server) {
 		Name:        "file_edit",
 		Description: "Surgical text replacement in a remote file (like a local Edit tool): finds old_string exactly and replaces it. Requires the matched region to be covered by a prior file_read (read-before-write guard); replace_all additionally requires full-file coverage. Fails when old_string is absent or matches multiple times (unless replace_all). UTF-8 text only, 16 MiB cap.",
 	}, srv.fileEdit)
+	addTool(s, &mcp.Tool{
+		Name:        "file_mkdir",
+		Description: "Create a remote directory (blocked in readonly sessions). parents=true creates the full path like mkdir -p; the default fails when the parent does not exist. Idempotent: an existing directory returns made=false.",
+	}, srv.fileMkdir)
+	addTool(s, &mcp.Tool{
+		Name:        "file_list",
+		Description: "List a remote directory via SFTP (names, sizes, mtimes, modes, sorted). Read-only — works in readonly sessions.",
+	}, srv.fileList)
+	addTool(s, &mcp.Tool{
+		Name:        "file_stat",
+		Description: "Stat a remote path via SFTP (size, mtime, is_dir, mode). Read-only — works in readonly sessions.",
+	}, srv.fileStat)
+	addTool(s, &mcp.Tool{
+		Name:        "ssh_known_hosts",
+		Description: "Manage the local ~/.ssh/known_hosts file. action=list returns every learned host key with its SHA256 fingerprint. action=remove deletes the entries for host[:port] — the recovery path when accept-new refuses a changed key (rebuilt host, reused IP). Hashed entries (|1|...) cannot be matched by host.",
+	}, srv.sshKnownHosts)
+	addTool(s, &mcp.Tool{
+		Name:        "ssh_resize",
+		Description: "Resize the session's PTY (cols x rows). Use before starting wide TUI programs (htop, vim splits) so their full layout renders on the screen model.",
+	}, srv.sshResize)
+	addTool(s, &mcp.Tool{
+		Name:        "ssh_forward_open",
+		Description: "Open a port forward over an SSH session. kind=local (-L): listen on this machine, the target is reached FROM the SSH server (reach databases behind the host). kind=remote (-R): the SSH server listens, the target is reached from this machine. kind=dynamic (-D): local SOCKS5 proxy, per-connection target reached from the SSH server. listen_port=0 picks a free port (returned in the result). Forwards close when the session closes.",
+	}, srv.sshForwardOpen)
+	addTool(s, &mcp.Tool{
+		Name:        "ssh_forward_close",
+		Description: "Close a port forward opened by ssh_forward_open.",
+	}, srv.sshForwardClose)
+	addTool(s, &mcp.Tool{
+		Name:        "ssh_forward_list",
+		Description: "List active port forwards with their listen addresses and targets.",
+	}, srv.sshForwardList)
+	addTool(s, &mcp.Tool{
+		Name:        "ssh_auth_answer",
+		Description: "Complete a pending ssh_open that returned auth_id + prompts (interactive_auth=true with MFA/keyboard-interactive servers). Pass the answers in prompt order; the returned shape is the normal ssh_open result with session_id. Handshakes expire after 120s.",
+	}, srv.sshAuthAnswer)
 }

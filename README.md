@@ -37,7 +37,8 @@ go build -o ssh-pty-mcp .
 
 | Tool | Purpose |
 |---|---|
-| `ssh_open` / `ssh_close` / `ssh_list` | Session lifecycle (key / SSH-agent / password auth, `~/.ssh/config` resolution, known_hosts accept-new, optional session alias) |
+| `ssh_open` / `ssh_close` / `ssh_list` | Session lifecycle (key / SSH-agent / password / interactive MFA auth, `~/.ssh/config` resolution, known_hosts accept-new, optional session alias) |
+| `ssh_auth_answer` | Complete a pending `ssh_open` that surfaced MFA/keyboard-interactive prompts (`interactive_auth=true`) |
 | `ssh_add_server` / `ssh_list_servers` | Add/replace entries in `servers.toml` (validated, preserves other content) and list the registry |
 | `ssh_shell` | Run a command in the persistent shell; returns clean output + exit code |
 | `ssh_shell_async` / `ssh_task_status` / `ssh_task_cancel` | Background a persistent-shell command; poll or cancel it |
@@ -45,7 +46,17 @@ go build -o ssh-pty-mcp .
 | `ssh_ready` | Probe whether the shell is at a prompt |
 | `ssh_type` / `ssh_press` / `ssh_signal` | Type text, press named keys (`ctrl+c`, `f5`, `up`...), send signals |
 | `ssh_expect` / `ssh_screen` | Wait for a regex on stream/screen; read the rendered screen (full or `tail_lines`) |
-| `file_read` / `file_write` / `file_edit` / `ssh_upload` / `ssh_download` / `ssh_copy` | SFTP file ops. `file_write(overwrite)`, overwrites via `ssh_upload`/`ssh_copy`, and `file_edit` require prior read coverage — enforced |
+| `ssh_resize` | Resize the PTY (cols x rows) so wide TUI programs render fully |
+| `ssh_forward_open` / `ssh_forward_close` / `ssh_forward_list` | Port forwards: `local` (-L), `remote` (-R), `dynamic` (SOCKS5 -D) |
+| `ssh_known_hosts` | List or remove entries in the local `~/.ssh/known_hosts` (recovery when a host key changes) |
+| `file_read` / `file_write` / `file_edit` / `file_mkdir` / `file_list` / `file_stat` | SFTP file ops. `file_write(overwrite)`, overwrites via `ssh_upload`/`ssh_copy`, and `file_edit` require prior read coverage — enforced. All SFTP calls are watchdog-bounded |
+| `ssh_upload` / `ssh_download` / `ssh_copy` | SFTP transfers. Overwriting an existing remote file requires a prior full `file_read` (read-before-write guard) |
+
+MFA: pass `interactive_auth=true` to `ssh_open` (with optional preloaded
+`mfa_answers`). When the server prompts, `ssh_open` returns `auth_id` +
+`prompts` instead of a session; feed the answers to `ssh_auth_answer` to
+finish opening. Without the flag, keyboard-interactive prompts are answered
+with the password as before.
 
 ## Behavior notes
 

@@ -190,6 +190,16 @@ func (s *Shared) LastOutputAt() time.Time {
 	return s.st.lastOutputAt
 }
 
+// Resize changes the terminal geometry of the screen model.
+func (s *Shared) Resize(rows, cols int) {
+	s.mu.Lock()
+	s.st.parser.Resize(cols, rows)
+	ch := s.notify
+	s.notify = make(chan struct{})
+	s.mu.Unlock()
+	close(ch)
+}
+
 // EndOffset returns the absolute stream offset one past the newest byte.
 func (s *Shared) EndOffset() int64 {
 	s.mu.Lock()
@@ -548,21 +558,66 @@ type Session struct {
 	bracketedPaste bool
 	borrowed       atomic.Int32 // shared-bastion references; >0 keeps the client open on Close
 	closeOnce      sync.Once
+
+	onCloseMu sync.Mutex
+	onClose   []func()
+}
+
+// AddOnClose registers a callback fired once when the session closes (used
+// to tear down port forwards and other session-scoped resources).
+func (s *Session) AddOnClose(fn func()) {
+	s.onCloseMu.Lock()
+	defer s.onCloseMu.Unlock()
+	s.onClose = append(s.onClose, fn)
 }
 
 // SFTP lazily establishes (and caches) the SFTP subsystem for the session.
+// Acquisition is itself bounded by the watchdog: an unresponsive subsystem
+// handshake must not cascade onto every later file call.
 func (s *Session) SFTP() (*sftp.Client, error) {
 	s.sftpMu.Lock()
-	defer s.sftpMu.Unlock()
-	if s.sftp != nil {
-		return s.sftp, nil
+	c := s.sftp
+	s.sftpMu.Unlock()
+	if c != nil {
+		return c, nil
 	}
-	c, err := sftp.NewClient(s.Client)
-	if err != nil {
-		return nil, err
+	type res struct {
+		c   *sftp.Client
+		err error
 	}
-	s.sftp = c
-	return c, nil
+	ch := make(chan res, 1)
+	go func() {
+		c, err := sftp.NewClient(s.Client)
+		ch <- res{c, err}
+	}()
+	timer := time.NewTimer(sftpTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return nil, r.err
+		}
+		s.sftpMu.Lock()
+		if s.sftp == nil {
+			s.sftp = r.c
+		}
+		c := s.sftp
+		s.sftpMu.Unlock()
+		return c, nil
+	case <-timer.C:
+		// Cache the client if the stalled handshake eventually completes.
+		go func() {
+			r := <-ch
+			if r.err == nil {
+				s.sftpMu.Lock()
+				if s.sftp == nil {
+					s.sftp = r.c
+				}
+				s.sftpMu.Unlock()
+			}
+		}()
+		return nil, fmt.Errorf("sftp subsystem init timed out after %s (session %s)", sftpTimeout, s.ID)
+	}
 }
 
 // CheckAlive errors when the session is closed or the shell died.
@@ -621,7 +676,9 @@ func (s *Session) Close() {
 	s.closeOnce.Do(func() {
 		s.alive.Store(false)
 		if s.sftp != nil {
-			_ = s.sftp.Close()
+			// pkg/sftp Close waits for in-flight ops; a stalled one must
+			// not block session teardown.
+			go func() { _ = s.sftp.Close() }()
 		}
 		if s.Channel != nil {
 			_ = s.Channel.Close()
@@ -635,7 +692,16 @@ func (s *Session) Close() {
 		if s.Shared != nil && s.Shared.st.parser != nil {
 			_ = s.Shared.st.parser.Close() // ends the input-pipe drain goroutine
 		}
-		s.Shared.MarkEOF()
+		if s.Shared != nil {
+			s.Shared.MarkEOF()
+		}
+		s.onCloseMu.Lock()
+		fns := s.onClose
+		s.onClose = nil
+		s.onCloseMu.Unlock()
+		for _, fn := range fns {
+			fn()
+		}
 	})
 }
 

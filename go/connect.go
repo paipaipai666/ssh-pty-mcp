@@ -32,6 +32,59 @@ const (
 	HostKeyOff
 )
 
+// authAnswerTimeout bounds how long a pending interactive-auth handshake
+// waits for ssh_auth_answer before failing.
+const authAnswerTimeout = 120 * time.Second
+
+// AuthGate carries interactive (keyboard-interactive) answers for one open:
+// preloaded MFA codes are consumed first; any remaining prompt is surfaced
+// to the agent via promptCh and blocks until answers arrive.
+type AuthGate struct {
+	preload   []string
+	promptCh  chan []string // first surfaced prompts (cap 1)
+	answersCh chan []string // agent answers (cap 1)
+}
+
+// NewAuthGate builds a gate with preloaded answers (may be empty).
+func NewAuthGate(preload []string) *AuthGate {
+	return &AuthGate{
+		preload:   preload,
+		promptCh:  make(chan []string, 1),
+		answersCh: make(chan []string, 1),
+	}
+}
+
+// take consumes n preloaded answers, or returns nil when fewer remain.
+func (g *AuthGate) take(n int) []string {
+	if len(g.preload) < n {
+		return nil
+	}
+	ans := g.preload[:n]
+	g.preload = g.preload[n:]
+	return ans
+}
+
+// authResult is the outcome of a (possibly pending) open handshake.
+type authResult struct {
+	opened *Opened
+	err    error
+}
+
+// AuthPendingError is returned by Open when an interactive auth prompt must
+// be answered via the ssh_auth_answer tool before the session can open.
+// Done carries the handshake outcome once answers arrive.
+type AuthPendingError struct {
+	Prompts []string
+	done    <-chan authResult
+}
+
+func (e *AuthPendingError) Error() string {
+	return "authentication waiting for interactive answers"
+}
+
+// Done returns the channel that receives the handshake result.
+func (e *AuthPendingError) Done() <-chan authResult { return e.done }
+
 // ConnectParams is everything ssh_open needs to dial.
 type ConnectParams struct {
 	Host           string
@@ -48,6 +101,9 @@ type ConnectParams struct {
 	HostKeyPolicy  HostKeyPolicy
 	Cols, Rows     int
 	ConnectTimeout time.Duration
+	// Gate enables interactive (keyboard-interactive/MFA) auth surfacing;
+	// nil keeps the legacy password-answers-everything behavior.
+	Gate *AuthGate
 }
 
 // Opened is a freshly opened session plus the auth method that succeeded.
@@ -182,14 +238,6 @@ func expandHome(path string) string {
 	return path
 }
 
-func knownHostsPath() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".ssh", "known_hosts")
-}
-
 // hostKeyCallback implements the accept-new policy: known keys must match,
 // unknown keys are learned into ~/.ssh/known_hosts.
 func hostKeyCallback(policy HostKeyPolicy, host string, port int) ssh.HostKeyCallback {
@@ -309,9 +357,16 @@ func authenticate(r resolved, params *ConnectParams) (*ssh.Client, string, error
 			return client, "password", nil
 		}
 		lastErr = err
-		// Some servers only offer keyboard-interactive: retry with the
-		// password answering every prompt.
-		client, err = connectOne(target, mk(keyboardInteractive(params.Password)))
+		// Some servers only offer keyboard-interactive: interactive_auth=true
+		// surfaces the prompts for ssh_auth_answer; otherwise answer every
+		// prompt with the password (legacy behavior).
+		var kbi ssh.AuthMethod
+		if params.Gate != nil {
+			kbi = gateChallenge(params.Gate)
+		} else {
+			kbi = keyboardInteractive(params.Password)
+		}
+		client, err = connectOne(target, mk(kbi))
 		if err == nil {
 			return client, "keyboard-interactive", nil
 		}
@@ -341,6 +396,30 @@ func keyboardInteractive(password string) ssh.AuthMethod {
 			answers[i] = password
 		}
 		return answers, nil
+	})
+}
+
+// gateChallenge surfaces keyboard-interactive prompts to the agent: preloaded
+// answers are consumed first, then the first prompt set is published and the
+// handshake blocks for ssh_auth_answer (or the timeout).
+func gateChallenge(g *AuthGate) ssh.AuthMethod {
+	return ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+		if ans := g.take(len(questions)); ans != nil {
+			return ans, nil
+		}
+		select {
+		case g.promptCh <- questions:
+		default: // first prompt already surfaced
+		}
+		select {
+		case ans := <-g.answersCh:
+			if len(ans) != len(questions) {
+				return nil, fmt.Errorf("expected %d answers, got %d", len(questions), len(ans))
+			}
+			return ans, nil
+		case <-time.After(authAnswerTimeout):
+			return nil, fmt.Errorf("timed out after %s waiting for interactive auth answers (use ssh_auth_answer)", authAnswerTimeout)
+		}
 	})
 }
 
@@ -397,8 +476,28 @@ func resolveJump(spec string, base *ConnectParams) resolved {
 }
 
 // Open connects, authenticates, opens a PTY shell, spawns the pump, probes
-// the shell kind, and returns the ready session.
+// the shell kind, and returns the ready session. With an AuthGate, the
+// handshake runs in the background and the first interactive prompt
+// surfaces as an *AuthPendingError for ssh_auth_answer to complete.
 func Open(params *ConnectParams, manager *SessionManager) (*Opened, error) {
+	if params.Gate != nil {
+		ch := make(chan authResult, 1)
+		go func() {
+			o, err := openInner(params, manager)
+			ch <- authResult{o, err}
+		}()
+		select {
+		case r := <-ch:
+			return r.opened, r.err
+		case prompts := <-params.Gate.promptCh:
+			return nil, &AuthPendingError{Prompts: prompts, done: ch}
+		}
+	}
+	return openInner(params, manager)
+}
+
+// openInner is the full connect/auth/shell sequence.
+func openInner(params *ConnectParams, manager *SessionManager) (*Opened, error) {
 	r, err := resolve(params)
 	if err != nil {
 		return nil, err

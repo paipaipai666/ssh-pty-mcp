@@ -7,6 +7,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -492,6 +494,7 @@ func TestE2EDocker(t *testing.T) {
 	}
 
 	e2eScenario32to39(t, srv, id, port, container, local, auditPath)
+	e2eScenarios40Plus(t, srv, id, port, container)
 }
 
 func e2eOpenParamsWith(port int, mutate func(*SshOpenParams)) SshOpenParams {
@@ -596,6 +599,13 @@ func e2eScenario32to39(t *testing.T, srv *Server, id string, port int, container
 
 	// Scenario 38: host-key change is REFUSED under accept-new.
 	{
+		// Isolate known_hosts into a temp home: docker reuses host ports across
+		// runs, and stale learned keys from earlier runs would otherwise look
+		// like a mismatch.
+		khHome := t.TempDir()
+		oldHome := userHomeDir
+		userHomeDir = func() (string, error) { return khHome, nil }
+		defer func() { userHomeDir = oldHome }()
 		ca, pa := startContainer(t)
 		_, learn, err := srv.sshOpen(ctx, nil, e2eOpenParamsWith(pa, func(p *SshOpenParams) { p.HostKeyPolicy = "accept-new" }))
 		if err != nil {
@@ -647,7 +657,7 @@ func e2eScenario32to39(t *testing.T, srv *Server, id string, port int, container
 			t.Fatal("38: off policy still opens after key change")
 		}
 		srv.sshClose(ctx, nil, e2eSID(off.SessionID))
-		home, err := os.UserHomeDir()
+		home, err := userHomeDir()
 		if err == nil {
 			kh := filepath.Join(home, ".ssh", "known_hosts")
 			if text, err := os.ReadFile(kh); err == nil {
@@ -829,4 +839,239 @@ func e2eAgentScenario(t *testing.T, port int, containerID string) {
 		t.Fatalf("scenario 9: authenticated via agent, got %q", o.AuthMethod)
 	}
 	o.Session.Close()
+}
+
+// Scenarios 40+: the gap-closing tools (mkdir/list/stat, resize, forwards,
+// known_hosts) plus edge-case hardening of existing tools. Runs after
+// e2eScenario32to39, which closes s1 — so open a fresh session here.
+func e2eScenarios40Plus(t *testing.T, srv *Server, deadID string, port int, container *e2eContainer) {
+	ctx := context.Background()
+	id := e2eOpenTool(t, srv, port, nil).SessionID
+	defer srv.sshClose(ctx, nil, e2eSID(id))
+	_ = deadID
+
+	// Scenario 40: file_mkdir / file_list / file_stat.
+	_, mk, err := srv.fileMkdir(ctx, nil, FileMkdirParams{SessionID: id, Path: "/tmp/spm_dir/a/b", Parents: true})
+	if err != nil || !mk.Made {
+		t.Fatalf("40: mkdir -p: %+v %v", mk, err)
+	}
+	_, mk2, err := srv.fileMkdir(ctx, nil, FileMkdirParams{SessionID: id, Path: "/tmp/spm_dir/a/b"})
+	if err != nil || mk2.Made {
+		t.Fatalf("40: mkdir idempotent: %+v %v", mk2, err)
+	}
+	srv.fileWrite(ctx, nil, FileWriteParams{SessionID: id, Path: "/tmp/spm_dir/z.txt", Content: "z", Mode: "overwrite"})
+	srv.fileWrite(ctx, nil, FileWriteParams{SessionID: id, Path: "/tmp/spm_dir/a.txt", Content: "a", Mode: "overwrite"})
+	_, list40, err := srv.fileList(ctx, nil, FileListParams{SessionID: id, Path: "/tmp/spm_dir"})
+	if err != nil || len(list40.Entries) != 3 {
+		t.Fatalf("40: list: %+v %v", list40, err)
+	}
+	names := []string{list40.Entries[0].Name, list40.Entries[1].Name, list40.Entries[2].Name}
+	// Byte-wise sort: "a" (prefix) precedes "a.txt".
+	if names[0] != "a" || names[1] != "a.txt" || names[2] != "z.txt" {
+		t.Fatalf("40: sorted entries: %v", names)
+	}
+	byName := map[string]FileListEntry{}
+	for _, e := range list40.Entries {
+		byName[e.Name] = e
+	}
+	if byName["a.txt"].Size != 1 || byName["a"].IsDir != true || byName["a"].Mode != "drwxr-xr-x" {
+		t.Fatalf("40: entry fields: %+v", list40.Entries)
+	}
+	_, st40, err := srv.fileStat(ctx, nil, FileStatParams{SessionID: id, Path: "/tmp/spm_dir/a.txt"})
+	if err != nil || st40.Size != 1 || st40.IsDir {
+		t.Fatalf("40: stat: %+v %v", st40, err)
+	}
+	_, _, err = srv.fileList(ctx, nil, FileListParams{SessionID: id, Path: "/tmp/spm_dir/a.txt"})
+	mustErrContains(t, err, "not a directory", "40 list file")
+	// readonly sessions: stat/list allowed, mkdir blocked.
+	_, ro40, err := srv.sshOpen(ctx, nil, e2eOpenParamsWith(port, func(p *SshOpenParams) { p.Mode = "readonly" }))
+	if err != nil {
+		t.Fatalf("40: readonly open: %v", err)
+	}
+	if _, _, err := srv.fileStat(ctx, nil, FileStatParams{SessionID: ro40.SessionID, Path: "/tmp/spm_dir/a.txt"}); err != nil {
+		t.Fatalf("40: readonly stat allowed: %v", err)
+	}
+	_, _, err = srv.fileMkdir(ctx, nil, FileMkdirParams{SessionID: ro40.SessionID, Path: "/tmp/ro_dir"})
+	mustErrContains(t, err, "readonly", "40 readonly mkdir")
+	srv.sshClose(ctx, nil, e2eSID(ro40.SessionID))
+
+	// Scenario 41: ssh_resize reflected in stty size.
+	if _, _, err := srv.sshResize(ctx, nil, SshResizeParams{SessionID: id, Cols: 200, Rows: 50}); err != nil {
+		t.Fatalf("41: resize: %v", err)
+	}
+	if r := e2eRun(t, srv, id, "stty size"); !strings.Contains(r.Output, "50 200") {
+		t.Fatalf("41: stty size, got %q", r.Output)
+	}
+	_, _, err = srv.sshResize(ctx, nil, SshResizeParams{SessionID: id, Cols: 0, Rows: 50})
+	mustErrContains(t, err, "between 1 and 1000", "41 bounds")
+	srv.sshResize(ctx, nil, SshResizeParams{SessionID: id, Cols: 120, Rows: 32})
+
+	// Scenario 42: local forward (-L): reach the container's own sshd through
+	// a localhost listener on this machine.
+	_, f42, err := srv.sshForwardOpen(ctx, nil, SshForwardOpenParams{
+		SessionID: id, Kind: "local", ListenHost: "127.0.0.1", ListenPort: ptr(0),
+		TargetHost: "127.0.0.1", TargetPort: ptr(22),
+	})
+	if err != nil {
+		t.Fatalf("42: open local forward: %v", err)
+	}
+	if f42.ListenPort <= 0 {
+		t.Fatalf("42: no assigned port: %+v", f42)
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(f42.ListenPort)), 5*time.Second)
+	if err != nil {
+		t.Fatalf("42: dial forward: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 8)
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "SSH-2.0-" {
+		t.Fatalf("42: ssh banner via forward: %q %v", buf, err)
+	}
+	conn.Close()
+	_, fl42, err := srv.sshForwardList(ctx, nil, struct{}{})
+	if err != nil || len(fl42.Forwards) != 1 || fl42.Forwards[0].Kind != "local" {
+		t.Fatalf("42: list: %+v %v", fl42, err)
+	}
+	if _, _, err := srv.sshForwardClose(ctx, nil, SshForwardCloseParams{ForwardID: f42.ForwardID}); err != nil {
+		t.Fatalf("42: close: %v", err)
+	}
+	_, err = net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(f42.ListenPort)), 300*time.Millisecond)
+	if err == nil {
+		t.Fatal("42: listener still open after close")
+	}
+
+	// Scenario 43: remote forward (-R): the container listens; connecting
+	// there tunnels back and the target is dialed from this process.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			c.Write([]byte("HELLO_FROM_TEST"))
+			c.Close()
+		}
+	}()
+	echoPort := echoLn.Addr().(*net.TCPAddr).Port
+	_, f43, err := srv.sshForwardOpen(ctx, nil, SshForwardOpenParams{
+		SessionID: id, Kind: "remote", ListenHost: "127.0.0.1", ListenPort: ptr(0),
+		TargetHost: "127.0.0.1", TargetPort: ptr(echoPort),
+	})
+	if err != nil {
+		t.Fatalf("43: open remote forward: %v", err)
+	}
+	ncOut, err := exec.Command("docker", "exec", "-i", container.id, "sh", "-c",
+		fmt.Sprintf("(sleep 2; echo) | nc -w 3 127.0.0.1 %d", f43.ListenPort)).Output()
+	if err != nil || !strings.Contains(string(ncOut), "HELLO_FROM_TEST") {
+		t.Fatalf("43: remote forward roundtrip: %q %v", ncOut, err)
+	}
+	srv.sshForwardClose(ctx, nil, SshForwardCloseParams{ForwardID: f43.ForwardID})
+
+	// Scenario 44: known_hosts list/remove cycle (accept-new learning).
+	khHome := t.TempDir()
+	oldHome44 := userHomeDir
+	userHomeDir = func() (string, error) { return khHome, nil }
+	defer func() { userHomeDir = oldHome44 }()
+	ka, kaPort := startContainer(t)
+	defer ka.cleanup()
+	learned := false
+	for i := 0; i < 20 && !learned; i++ {
+		_, o, err := srv.sshOpen(ctx, nil, e2eOpenParamsWith(kaPort, func(p *SshOpenParams) { p.HostKeyPolicy = "accept-new" }))
+		if err == nil {
+			srv.sshClose(ctx, nil, e2eSID(o.SessionID))
+			learned = true
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if !learned {
+		t.Fatal("44: accept-new open never succeeded")
+	}
+	_, kh44, err := srv.sshKnownHosts(ctx, nil, SshKnownHostsParams{Action: "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	needle := fmt.Sprintf("[127.0.0.1]:%d", kaPort)
+	found := false
+	for _, e := range kh44.Entries {
+		if e.Hosts == needle && strings.HasPrefix(e.Fingerprint, "SHA256:") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("44: learned entry %s missing from list: %+v", needle, kh44.Entries)
+	}
+	_, rm, err := srv.sshKnownHosts(ctx, nil, SshKnownHostsParams{Action: "remove", Host: "127.0.0.1", Port: ptr(kaPort)})
+	if err != nil || rm.Removed != 1 {
+		t.Fatalf("44: remove: %+v %v", rm, err)
+	}
+	_, kh44b, _ := srv.sshKnownHosts(ctx, nil, SshKnownHostsParams{Action: "list"})
+	for _, e := range kh44b.Entries {
+		if e.Hosts == needle {
+			t.Fatal("44: entry still present after remove")
+		}
+	}
+	_, _, err = srv.sshKnownHosts(ctx, nil, SshKnownHostsParams{Action: "bogus"})
+	mustErrContains(t, err, "list", "44 action validation")
+
+	// Edge hardening: truncation.
+	tr := e2eRun(t, srv, id, "true") // settle at a prompt
+	_ = tr
+	_, trOut, err := srv.sshShell(ctx, nil, SshShellParams{SessionID: id, Command: "seq 1 200", TimeoutMS: 30000, MaxOutputBytes: 64})
+	if err != nil {
+		t.Fatalf("edge truncation: %v", err)
+	}
+	if !trOut.Truncated || len(trOut.Output) > 64 {
+		t.Fatalf("edge: truncated=%v len=%d", trOut.Truncated, len(trOut.Output))
+	}
+
+	// Edge hardening: expect captures (with an unmatched optional group).
+	srv.sshType(ctx, nil, SshTypeParams{SessionID: id, Text: "echo SPM_4711\n"})
+	_, cap, err := srv.sshExpect(ctx, nil, SshExpectParams{SessionID: id, Pattern: "SPM_(\\d+)|(NOMATCH)", TimeoutMS: 10000})
+	if err != nil || !cap.Matched || len(cap.Captures) != 2 || cap.Captures[0] != "4711" || cap.Captures[1] != "" {
+		t.Fatalf("edge: captures: %+v %v", cap, err)
+	}
+
+	// Edge hardening: file_read beyond EOF.
+	_, frE, err := srv.fileRead(ctx, nil, FileReadParams{SessionID: id, Path: "/tmp/spm_dir/a.txt", Offset: 999})
+	if err != nil || frE.Content != "" || !frE.EOF {
+		t.Fatalf("edge: read beyond EOF: %+v %v", frE, err)
+	}
+
+	// Edge hardening: file_edit no-op and length-changing replacement.
+	srv.fileWrite(ctx, nil, FileWriteParams{SessionID: id, Path: "/tmp/edge.txt", Content: "alpha beta gamma\n", Mode: "overwrite"})
+	srv.fileRead(ctx, nil, FileReadParams{SessionID: id, Path: "/tmp/edge.txt"})
+	_, noop, err := srv.fileEdit(ctx, nil, FileEditParams{SessionID: id, Path: "/tmp/edge.txt", OldString: "beta", NewString: "beta"})
+	if err != nil || noop.Replacements != 1 {
+		t.Fatalf("edge: no-op edit: %+v %v", noop, err)
+	}
+	_, long, err := srv.fileEdit(ctx, nil, FileEditParams{SessionID: id, Path: "/tmp/edge.txt", OldString: "beta", NewString: "beta-extended-longer"})
+	if err != nil || !strings.Contains(long.Context, "beta-extended-longer") {
+		t.Fatalf("edge: length-changing edit: %+v %v", long, err)
+	}
+	_, frE2, _ := srv.fileRead(ctx, nil, FileReadParams{SessionID: id, Path: "/tmp/edge.txt"})
+	if !strings.Contains(frE2.Content, "beta-extended-longer") {
+		t.Fatalf("edge: content after edit: %q", frE2.Content)
+	}
+
+	// Edge hardening: empty-content overwrite of a read file.
+	srv.fileRead(ctx, nil, FileReadParams{SessionID: id, Path: "/tmp/edge.txt"})
+	if _, _, err := srv.fileWrite(ctx, nil, FileWriteParams{SessionID: id, Path: "/tmp/edge.txt", Content: "", Mode: "overwrite"}); err != nil {
+		t.Fatalf("edge: empty overwrite after read: %v", err)
+	}
+	_, stE, _ := srv.fileStat(ctx, nil, FileStatParams{SessionID: id, Path: "/tmp/edge.txt"})
+	if stE.Size != 0 {
+		t.Fatalf("edge: size after empty overwrite: %d", stE.Size)
+	}
+
+	// Edge hardening: copy guard (same-session overwrite without fresh read).
+	srv.fileWrite(ctx, nil, FileWriteParams{SessionID: id, Path: "/tmp/copy_guard_src.txt", Content: "payload", Mode: "overwrite"})
+	srv.fileWrite(ctx, nil, FileWriteParams{SessionID: id, Path: "/tmp/copy_guard_dst.txt", Content: "old", Mode: "overwrite"})
+	_, _, err = srv.sshCopy(ctx, nil, SshCopyParams{FromSession: id, FromPath: "/tmp/copy_guard_src.txt", ToSession: id, ToPath: "/tmp/copy_guard_dst.txt"})
+	mustErrContains(t, err, "file_read", "edge copy guard")
 }
