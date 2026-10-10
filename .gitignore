@@ -1,2 +1,4 @@
 /go/ssh-pty-mcp.exe
+/go/ssh-pty-mcp.exe.bak
 *.log
+.serena/
