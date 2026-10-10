@@ -2161,7 +2161,7 @@ func addTool[In, Out any](s *mcp.Server, t *mcp.Tool, h func(context.Context, *m
 		if err != nil {
 			return nil, fmt.Errorf("marshaling output: %w", err)
 		}
-		res.StructuredContent = outBytes
+		res.StructuredContent = json.RawMessage(outBytes)
 		if res.Content == nil {
 			res.Content = []mcp.Content{&mcp.TextContent{Text: string(outBytes)}}
 		}
