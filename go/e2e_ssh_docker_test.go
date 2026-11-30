@@ -2,6 +2,15 @@
 // Run with: SPM_E2E=1 go test -run TestE2EDocker -v .
 // Self-skips when SPM_E2E is unset or docker is unavailable.
 // Ported scenario-for-scenario from tests/ssh_e2e.rs.
+//
+// Scenarios that never needed docker inside the test (PTY persistence,
+// prompts, the screen model, security modes, session limits, ProxyJump through
+// an open session, local/remote forwards, the host-key cycle, the registry and
+// the audit trail) now also live in e2e_core_test.go, where they run against
+// either a docker container or any SPM_E2E_HOST/SPM_E2E_PORT target. What stays
+// here is what genuinely needs the docker CLI from inside the test: the
+// PowerShell container, the two-container bastion, and the docker-exec
+// scenarios.
 package main
 
 import (
@@ -1105,7 +1114,7 @@ func e2eScenarios40Plus(t *testing.T, srv *Server, deadID string, port int, cont
 	var paged strings.Builder
 	off := pageRun.OutputStartOffset
 	for off < pageRun.StreamOffset {
-		_, chunk, err := srv.sshReadStream(ctx, nil, SshReadStreamParams{SessionID: id, FromOffset: off, MaxBytes: 256})
+		_, chunk, err := srv.sshReadStream(ctx, nil, SshReadStreamParams{SessionID: id, FromOffset: &off, MaxBytes: 256})
 		if err != nil {
 			t.Fatalf("46: read_stream: %v", err)
 		}
@@ -1119,6 +1128,6 @@ func e2eScenarios40Plus(t *testing.T, srv *Server, deadID string, port int, cont
 	if !strings.Contains(full, "299\r\n300\r\n") {
 		t.Fatalf("46: paged tail missing: tail=%q", full[max(0, len(full)-40):])
 	}
-	_, _, err = srv.sshReadStream(ctx, nil, SshReadStreamParams{SessionID: id, FromOffset: -1})
+	_, _, err = srv.sshReadStream(ctx, nil, SshReadStreamParams{SessionID: id, FromOffset: int64Ptr(-1)})
 	mustErrContains(t, err, ">= 0", "46 offset validation")
 }

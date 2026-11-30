@@ -110,7 +110,27 @@ type ConnectParams struct {
 type Opened struct {
 	Session    *Session
 	AuthMethod string
+	// Attempts records every dial attempt when a retry was needed; empty on a
+	// first-try success. A flaky path shows up here instead of as a mystery.
+	Attempts []OpenAttempt
 }
+
+// OpenAttempt is one dial/auth attempt and why it ended.
+type OpenAttempt struct {
+	Attempt int    `json:"attempt"`
+	MS      int64  `json:"ms"`
+	Code    string `json:"code,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// OpenFailure carries per-attempt detail for a failed open.
+type OpenFailure struct {
+	Err      error
+	Attempts []OpenAttempt
+}
+
+func (e *OpenFailure) Error() string { return e.Err.Error() }
+func (e *OpenFailure) Unwrap() error { return e.Err }
 
 type resolved struct {
 	host       string
@@ -510,6 +530,7 @@ func openInner(params *ConnectParams, manager *SessionManager) (*Opened, error) 
 	// Every intermediate connection stays alive for the session's lifetime.
 	var client *ssh.Client
 	var authMethod string
+	var attempts []OpenAttempt
 	var owned []io.Closer
 	var keptShared []*Session // pins borrowed bastion sessions (and their clients) alive
 	if jump := strings.TrimSpace(r.proxyJump); jump != "" {
@@ -567,9 +588,9 @@ func openInner(params *ConnectParams, manager *SessionManager) (*Opened, error) 
 			return nil, fmt.Errorf("bastion cannot reach %s: %w", target, err)
 		}
 	} else {
-		client, authMethod, err = dialOne(r, params)
+		client, authMethod, attempts, err = dialWithRetry(r, params)
 		if err != nil {
-			return nil, err
+			return nil, &OpenFailure{Err: err, Attempts: attempts}
 		}
 	}
 
@@ -594,9 +615,11 @@ func openInner(params *ConnectParams, manager *SessionManager) (*Opened, error) 
 		bastions: owned,
 	}
 	s.alive.Store(true)
+	s.NoteKeepaliveOK()
+	s.SetConnectParams(params)
 
 	// Pump: remote bytes -> screen model + stream buffer (stdout + stderr).
-	go pumpChannel(s, shared, &s.alive)
+	go pumpChannel(s, shared)
 
 	// Terminal-reply writer: answers DSR/DA queries the pump detected.
 	go func() {
@@ -607,7 +630,7 @@ func openInner(params *ConnectParams, manager *SessionManager) (*Opened, error) 
 
 	// Keepalive: russh used 15s interval, 3 misses. A failed SendRequest
 	// means the connection is gone — close so liveness surfaces.
-	go keepalive(client, &s.alive)
+	go keepalive(client, s)
 
 	// Shell probes. Order matters (POSIX printf → pwsh CR probe → cmd ver).
 	start := shared.EndOffset()
@@ -638,12 +661,42 @@ func openInner(params *ConnectParams, manager *SessionManager) (*Opened, error) 
 		_ = s.Write([]byte(" export HISTCONTROL=\"${HISTCONTROL:+$HISTCONTROL:}ignorespace\"; setopt HIST_IGNORE_SPACE 2>/dev/null\n"))
 	}
 
-	return &Opened{Session: s, AuthMethod: authMethod}, nil
+	return &Opened{Session: s, AuthMethod: authMethod, Attempts: attempts}, nil
 }
 
 // dialOne connects directly and authenticates hop-by-hop.
 func dialOne(r resolved, params *ConnectParams) (client *ssh.Client, method string, err error) {
 	return authenticate(r, params)
+}
+
+// dialMaxAttempts bounds the connect retries. Three is enough to survive one
+// dropped SYN or a reset during handshake without hammering the server.
+const dialMaxAttempts = 3
+
+// dialWithRetry retries only transient transport faults: never auth, never
+// host-key, and never when interactive auth is in play (a retry would surface
+// the same prompts twice). Every attempt is recorded so a lossy path is
+// visible instead of being retried away.
+func dialWithRetry(r resolved, params *ConnectParams) (*ssh.Client, string, []OpenAttempt, error) {
+	var attempts []OpenAttempt
+	var lastErr error
+	for i := 1; i <= dialMaxAttempts; i++ {
+		start := time.Now()
+		client, method, err := dialOne(r, params)
+		ms := time.Since(start).Milliseconds()
+		if err == nil {
+			attempts = append(attempts, OpenAttempt{Attempt: i, MS: ms})
+			return client, method, attempts, nil
+		}
+		code, retry := classifyConnError(err)
+		attempts = append(attempts, OpenAttempt{Attempt: i, MS: ms, Code: code, Error: err.Error()})
+		lastErr = err
+		if params.Gate != nil || !retry || i == dialMaxAttempts {
+			break
+		}
+		time.Sleep(time.Duration(i) * 300 * time.Millisecond)
+	}
+	return nil, "", attempts, lastErr
 }
 
 // dialThrough tunnels an SSH connection over prev's direct-tcpip channel.
@@ -657,18 +710,10 @@ func dialThrough(prev *ssh.Client, r resolved, params *ConnectParams) (client *s
 	return authenticateOver(conn, target, r, params)
 }
 
-// authenticateOver runs the staged auth chain on an established transport.
-func authenticateOver(conn net.Conn, addr string, r resolved, params *ConnectParams) (*ssh.Client, string, error) {
-	timeout := params.ConnectTimeout
-	if timeout <= 0 {
-		timeout = 15 * time.Second
-	}
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	defer conn.SetDeadline(time.Time{})
-
-	// Staged attempts need a fresh handshake each; over a stream that means
-	// reconnecting — but streams allow only one handshake. So build the
-	// candidate list in one config, ordered like the Rust chain.
+// authMethods builds the ordered credential candidates: explicit key, agent,
+// then password/keyboard-interactive. Shared by the tunneled auth path and the
+// diagnostic ladder so a probe tests exactly what a real connect would.
+func authMethods(r resolved, params *ConnectParams) []ssh.AuthMethod {
 	var methods []ssh.AuthMethod
 	if path := strings.TrimSpace(r.privateKey); path != "" {
 		keyPath := expandHome(path)
@@ -696,6 +741,22 @@ func authenticateOver(conn net.Conn, addr string, r resolved, params *ConnectPar
 	if params.Password != "" {
 		methods = append(methods, ssh.Password(params.Password), keyboardInteractive(params.Password))
 	}
+	return methods
+}
+
+// authenticateOver runs the staged auth chain on an established transport.
+func authenticateOver(conn net.Conn, addr string, r resolved, params *ConnectParams) (*ssh.Client, string, error) {
+	timeout := params.ConnectTimeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	defer conn.SetDeadline(time.Time{})
+
+	// Staged attempts need a fresh handshake each; over a stream that means
+	// reconnecting — but streams allow only one handshake. So build the
+	// candidate list in one config, ordered like the Rust chain.
+	methods := authMethods(r, params)
 	if len(methods) == 0 {
 		return nil, "", fmt.Errorf("authentication failed for %s@%s: no usable credentials", r.user, addr)
 	}
@@ -749,7 +810,7 @@ func openShell(client *ssh.Client, params *ConnectParams) (*ssh.Session, io.Writ
 }
 
 // pumpChannel moves remote bytes into the screen model + stream buffer.
-func pumpChannel(s *Session, shared *Shared, alive *atomic.Bool) {
+func pumpChannel(s *Session, shared *Shared) {
 	feed := func(r io.Reader) {
 		buf := make([]byte, 32*1024)
 		for {
@@ -770,29 +831,82 @@ func pumpChannel(s *Session, shared *Shared, alive *atomic.Bool) {
 	go func() { feed(s.Stdout); done <- struct{}{} }()
 	go func() { feed(s.Stderr); done <- struct{}{} }()
 	<-done // stdout ending means the channel is done
-	alive.Store(false)
+	s.MarkDeath("the remote shell closed its channel (exit/logout, or the server ended the session)")
 	shared.MarkEOF()
 }
 
-// keepalive mirrors russh's keepalive_interval=15s, keepalive_max=3.
-func keepalive(client *ssh.Client, alive *atomic.Bool) {
-	t := time.NewTicker(15 * time.Second)
+// keepaliveConfig is the liveness policy for a session.
+type keepaliveConfig struct {
+	interval time.Duration // how often to ping
+	deadline time.Duration // per-request budget
+	maxMiss  int           // consecutive misses before the transport is declared dead
+}
+
+var (
+	defaultKeepalive = keepaliveConfig{interval: 15 * time.Second, deadline: 10 * time.Second, maxMiss: 3}
+	// keepalivePolicy is swapped atomically: a keepalive goroutine of an
+	// already-open session reads it concurrently with tests (and any future
+	// reconfiguration), so plain package variables would race.
+	keepalivePolicy atomic.Pointer[keepaliveConfig]
+)
+
+func init() { keepalivePolicy.Store(&defaultKeepalive) }
+
+// setKeepaliveForTest swaps the policy and returns a restore function.
+func setKeepaliveForTest(cfg keepaliveConfig) (restore func()) {
+	old := keepalivePolicy.Load()
+	keepalivePolicy.Store(&cfg)
+	return func() { keepalivePolicy.Store(old) }
+}
+
+// keepalive mirrors russh's 15s interval / 3 misses, with one addition that
+// matters: every request carries its own deadline. Without it a blackholed TCP
+// connection (SYN accepted, replies dropped) blocks SendRequest forever, the
+// miss counter never advances, and the session keeps looking healthy while
+// every later call hangs until its own timeout — the "silent death" case.
+func keepalive(client *ssh.Client, s *Session) {
+	cfg := keepalivePolicy.Load()
+	t := time.NewTicker(cfg.interval)
 	defer t.Stop()
 	misses := 0
 	for range t.C {
-		if !alive.Load() {
+		if !s.alive.Load() {
 			return
 		}
-		_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-		if err != nil {
-			misses++
-			if misses >= 3 {
-				alive.Store(false)
-				client.Close()
-				return
-			}
-		} else {
-			misses = 0
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+			done <- err
+		}()
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(cfg.deadline):
+			err = fmt.Errorf("keepalive timed out after %s", cfg.deadline)
 		}
+		if err == nil {
+			misses = 0
+			s.NoteKeepaliveOK()
+			continue
+		}
+		misses++
+		if misses < cfg.maxMiss {
+			continue
+		}
+		if s.TransferActive() {
+			// A bulk transfer is moving bytes over this same connection: the
+			// probes are most likely queued behind the payload, not lost. Defer
+			// to the transfer's progress watchdog instead of killing a session
+			// whose transfer is about to be interrupted for no reason.
+			misses = 0
+			continue
+		}
+		silence := "no reply since the session opened"
+		if last := s.LastKeepaliveOK(); !last.IsZero() {
+			silence = "last reply " + time.Since(last).Round(time.Second).String() + " ago"
+		}
+		s.MarkDeath(fmt.Sprintf("keepalive: %d consecutive misses (%s; %v) — the TCP path is blackholed, not cleanly closed", misses, silence, err))
+		client.Close()
+		return
 	}
 }

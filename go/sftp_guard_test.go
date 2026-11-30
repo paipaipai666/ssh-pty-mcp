@@ -30,7 +30,7 @@ func TestSFTPGuardTimesOutAndResets(t *testing.T) {
 		t.Fatalf("expected timeout error, got %v", err)
 	}
 	// The poisoned client was reset: a healthy call now succeeds.
-	srv.sftpDelay = 0
+	srv.sftpDelay.Store(0)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		_, _, err := s.fileStat(context.Background(), nil, FileStatParams{SessionID: o.Session.ID, Path: "/"})

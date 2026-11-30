@@ -165,9 +165,28 @@ func newEmulator(rows, cols int) *vt.Emulator {
 	// The emulator answers terminal queries (DSR/DA/mode reports) by writing
 	// to its input pipe, which blocks without a reader — deadlock inside
 	// Feed. We answer queries ourselves in the pump (terminalReply), so
-	// discard what the emulator generates.
-	go io.Copy(io.Discard, em)
+	// discard what the emulator generates. closeEmulatorInput ends this
+	// goroutine at teardown.
+	go io.Copy(io.Discard, em) //nolint:errcheck
 	return em
+}
+
+// closeEmulatorInput unblocks the reply-drain goroutine by closing the write
+// end of the emulator's input pipe.
+//
+// Emulator.Close() does the same thing, but sets an unsynchronized `closed`
+// field that the draining Read goroutine reads concurrently — a data race
+// inside the dependency (reproducible with -race on any session teardown).
+// Closing the pipe is what actually ends the goroutine, nothing reads the
+// emulator afterwards, and the emulator stays allocation-wise intact so a
+// screen snapshot still works after a close.
+func closeEmulatorInput(em *vt.Emulator) {
+	if em == nil {
+		return
+	}
+	if pw, ok := em.InputPipe().(io.Closer); ok {
+		_ = pw.Close()
+	}
 }
 
 // NotifyChan returns the current broadcast channel; it is replaced (and the
@@ -241,6 +260,14 @@ func (s *Shared) EndOffset() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.st.stream.EndOffset()
+}
+
+// BaseOffset returns the absolute offset of the oldest retained byte; bytes
+// before it have fallen out of the ring buffer.
+func (s *Shared) BaseOffset() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.st.stream.BaseOffset()
 }
 
 // ReadStream returns stream bytes [from, end).
@@ -537,6 +564,17 @@ func sortIntervals(ivs []interval) {
 	}
 }
 
+// Reset replaces the whole record with an exact "we know this file" claim.
+// Used after the server itself writes the file: our own bytes are known, so
+// the next write must not demand a fresh read.
+func (c *ReadCoverage) Reset(fp Fingerprint, size uint64) {
+	if size == 0 {
+		c.intervals = nil
+		return
+	}
+	c.intervals = []interval{{0, size, fp}}
+}
+
 // Missing returns sub-ranges of want not covered by intervals tagged fp.
 func (c *ReadCoverage) Missing(want interval, fp Fingerprint) []interval {
 	var gaps []interval
@@ -590,10 +628,20 @@ type Session struct {
 	reads      map[string]*ReadCoverage
 	writeLocks map[string]*sync.Mutex
 
-	alive          atomic.Bool
-	bracketedPaste bool
-	borrowed       atomic.Int32 // shared-bastion references; >0 keeps the client open on Close
-	closeOnce      sync.Once
+	alive           atomic.Bool
+	lastKeepalive   atomic.Int64 // unix nanos of the last keepalive reply (0 = none yet)
+	activeTransfers atomic.Int32 // bulk transfers in flight; keepalive defers death to them
+	bracketedPaste  bool
+	borrowed        atomic.Int32 // shared-bastion references; >0 keeps the client open on Close
+	closeOnce       sync.Once
+
+	// params is kept so ssh_reconnect can re-dial without the caller
+	// re-supplying credentials. Nil when the session was not opened through
+	// the tool layer.
+	params *ConnectParams
+
+	deathMu sync.Mutex
+	death   string // first recorded reason the session stopped being usable
 
 	onCloseMu sync.Mutex
 	onClose   []func()
@@ -623,7 +671,11 @@ func (s *Session) SFTP() (*sftp.Client, error) {
 	}
 	ch := make(chan res, 1)
 	go func() {
-		c, err := sftp.NewClient(s.Client)
+		// Concurrent writes pipeline the fixed 32 KiB packets instead of
+		// paying one round trip each: on a 50ms link that is the difference
+		// between 640 KB/s and tens of MB/s. Offsets are explicit, so the
+		// server sees the same file either way.
+		c, err := sftp.NewClient(s.Client, sftp.UseConcurrentWrites(true))
 		ch <- res{c, err}
 	}()
 	timer := time.NewTimer(sftpTimeout)
@@ -656,12 +708,81 @@ func (s *Session) SFTP() (*sftp.Client, error) {
 	}
 }
 
-// CheckAlive errors when the session is closed or the shell died.
+// MarkDeath records why a session stopped being usable (first reason wins)
+// and flips it dead. The reason is what turns "connection failed" into a
+// diagnosis the caller can act on.
+func (s *Session) MarkDeath(reason string) {
+	s.deathMu.Lock()
+	if s.death == "" {
+		s.death = reason
+	}
+	s.deathMu.Unlock()
+	s.alive.Store(false)
+}
+
+// DeathReason returns the recorded failure reason ("" when still healthy).
+func (s *Session) DeathReason() string {
+	s.deathMu.Lock()
+	defer s.deathMu.Unlock()
+	return s.death
+}
+
+// NoteKeepaliveOK records a successful liveness round trip.
+func (s *Session) NoteKeepaliveOK() { s.lastKeepalive.Store(time.Now().UnixNano()) }
+
+// BeginTransfer/EndTransfer bracket a bulk transfer. While one is running the
+// keepalive will not declare the session dead: the alive probes share the TCP
+// connection with the payload, so on a saturated uplink they queue and time
+// out while the transfer itself is healthy. The transfer's own progress
+// watchdog is the authority on liveness during that window.
+func (s *Session) BeginTransfer() { s.activeTransfers.Add(1) }
+func (s *Session) EndTransfer()   { s.activeTransfers.Add(-1) }
+
+// TransferActive reports whether a bulk transfer is in flight.
+func (s *Session) TransferActive() bool { return s.activeTransfers.Load() > 0 }
+
+// LastKeepaliveOK returns when the transport last answered a keepalive. The
+// zero time means it never did.
+func (s *Session) LastKeepaliveOK() time.Time {
+	n := s.lastKeepalive.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
+// SetConnectParams stores what ssh_reconnect needs to re-dial this target.
+func (s *Session) SetConnectParams(p *ConnectParams) { s.params = p }
+
+// ConnectParams returns the stored connect parameters (nil when unknown).
+func (s *Session) ConnectParams() *ConnectParams { return s.params }
+
+// CheckAlive errors when the session is closed, the shell died, or the
+// transport went silent. The message names the layer and the evidence so the
+// caller never has to guess between "session died" and "network died".
 func (s *Session) CheckAlive() error {
 	if s.alive.Load() && !s.Shared.EOF() {
 		return nil
 	}
-	return fmt.Errorf("session %s is closed or dead; open a new one with ssh_open", s.ID)
+	code := CodeTransportDead
+	reason := s.DeathReason()
+	if reason == "" {
+		if s.Shared.EOF() {
+			reason = "the remote shell exited (channel EOF)"
+		} else {
+			reason = "the transport closed without reporting why"
+		}
+	}
+	if strings.Contains(reason, "keepalive") {
+		code = CodeBlackhole
+	}
+	evidence := ""
+	if last := s.LastKeepaliveOK(); !last.IsZero() {
+		evidence = fmt.Sprintf("; last keepalive reply %s ago", time.Since(last).Round(time.Second))
+	}
+	return fmt.Errorf("%s", tagf(code,
+		"session %s is unusable: %s%s. Nothing was sent — this is a transport problem, not a command failure. Re-establish with ssh_reconnect (same credentials, cwd/env are lost) or ssh_open",
+		s.ID, reason, evidence))
 }
 
 // WriteLockFor returns the per-(session, path) write serialization lock.
@@ -726,7 +847,7 @@ func (s *Session) Close() {
 			_ = s.Client.Close()
 		}
 		if s.Shared != nil && s.Shared.st.parser != nil {
-			_ = s.Shared.st.parser.Close() // ends the input-pipe drain goroutine
+			closeEmulatorInput(s.Shared.st.parser) // ends the input-pipe drain goroutine
 		}
 		if s.Shared != nil {
 			s.Shared.MarkEOF()

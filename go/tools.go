@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -60,10 +61,36 @@ type authPending struct {
 type taskEntry struct {
 	mu        sync.Mutex
 	sessionID string
+	started   time.Time
 	done      bool
+	doneAt    time.Time
 	result    *SshShellOut
 	err       string
 	cancelled bool
+}
+
+// complete stores a task's outcome (no-op once cancelled).
+func (e *taskEntry) complete(out *SshShellOut) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cancelled {
+		return
+	}
+	e.done = true
+	e.doneAt = time.Now()
+	e.result = out
+}
+
+// fail stores a task's error (no-op once cancelled).
+func (e *taskEntry) fail(msg string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cancelled {
+		return
+	}
+	e.done = true
+	e.doneAt = time.Now()
+	e.err = msg
 }
 
 // NewServer wires the tool layer.
@@ -123,6 +150,8 @@ type SshOpenParams struct {
 	ConnectTimeout  int64    `json:"connect_timeout_ms,omitempty" jsonschema:"Connect timeout in milliseconds. Default 15000."`
 	InteractiveAuth *bool    `json:"interactive_auth,omitempty" jsonschema:"Surface keyboard-interactive (MFA) prompts instead of answering them with the password. When prompts arrive and mfa_answers cannot satisfy them, ssh_open returns auth_id + prompts; complete with ssh_auth_answer. Default false (legacy: password answers every prompt)."`
 	MfaAnswers      []string `json:"mfa_answers,omitempty" jsonschema:"Preloaded answers for interactive auth (e.g. a TOTP code), consumed in order across prompt rounds. Only used when interactive_auth=true."`
+	Force           bool     `json:"force,omitempty" jsonschema:"Open a second connection even when a live session to the same user@host:port already exists. Without it, ssh_open refuses and names the existing session — one target, one session, unless you say otherwise."`
+	NoDiagnose      *bool    `json:"no_diagnose,omitempty" jsonschema:"Skip the automatic layer probe when the connect fails. Default false: a transport-class failure runs the probe ladder once and appends the verdict."`
 }
 
 type SshOpenOut struct {
@@ -132,9 +161,14 @@ type SshOpenOut struct {
 	AuthMethod string `json:"auth_method,omitempty"`
 	Name       string `json:"name,omitempty"`
 	Mode       string `json:"mode,omitempty"`
+	// Attempts is present when a retry was needed: a flaky path shows up as
+	// data instead of a mystery.
+	Attempts []OpenAttempt `json:"attempts,omitempty"`
 	// Present instead of session_id when interactive auth needs answers.
 	AuthID  string   `json:"auth_id,omitempty"`
 	Prompts []string `json:"prompts,omitempty"`
+	// Note explains anything the caller must know about the session's state.
+	Note string `json:"note,omitempty"`
 }
 
 type SessionParams struct {
@@ -169,7 +203,7 @@ type SshAddServerParams struct {
 	ProxyJump  string   `json:"proxy_jump,omitempty"`
 	Mode       string   `json:"mode,omitempty" jsonschema:"unrestricted (default), readonly, or restricted."`
 	Allow      []string `json:"allow,omitempty" jsonschema:"Allowlist regexes, used when mode=restricted."`
-	Overwrite  bool     `json:"overwrite" jsonschema:"Replace an existing entry with the same name instead of erroring."`
+	Overwrite  *bool    `json:"overwrite,omitempty" jsonschema:"Replace an existing entry with the same name instead of erroring. Optional — omit it when adding a new entry; only meaningful when the name already exists."`
 }
 
 type AddServerOut struct {
@@ -197,6 +231,10 @@ type SshShellOut struct {
 	TimedOut     bool   `json:"timed_out"`
 	Truncated    bool   `json:"truncated"`
 	StreamOffset int64  `json:"stream_offset"`
+	// TaskID is set when the command outlived timeout_ms and was promoted to
+	// a background task instead of being reported as a failure. The command is
+	// still running remotely; poll ssh_task_status(task_id).
+	TaskID string `json:"task_id,omitempty"`
 	// Absolute stream offset where this command's output began; page
 	// forward with ssh_read_stream(from_offset=output_start_offset).
 	OutputStartOffset int64 `json:"output_start_offset"`
@@ -286,6 +324,7 @@ type TransferParams struct {
 	SessionID  string `json:"session_id"`
 	LocalPath  string `json:"local_path"`
 	RemotePath string `json:"remote_path"`
+	Verify     string `json:"verify,omitempty" jsonschema:"Post-transfer proof. size (default): one stat round trip, catches truncation and short writes. sha256: also compares digests (downgrades to size, with a note, when the remote has no hashing tool). none: report the byte count only."`
 }
 
 type SshCopyParams struct {
@@ -293,10 +332,24 @@ type SshCopyParams struct {
 	FromPath    string `json:"from_path"`
 	ToSession   string `json:"to_session"`
 	ToPath      string `json:"to_path"`
+	Verify      string `json:"verify,omitempty" jsonschema:"size (default) or sha256 (hashes both sides with a remote tool when available)."`
 }
 
 type TransferOut struct {
-	Bytes int64 `json:"bytes"`
+	Bytes      int64  `json:"bytes"`
+	LocalSize  int64  `json:"local_size,omitempty"`
+	RemoteSize int64  `json:"remote_size,omitempty"`
+	Verified   bool   `json:"verified"`
+	Verify     string `json:"verify"`
+	// Atomic: the destination was replaced by rename, never truncated in
+	// place, so a failed transfer cannot have damaged the previous version.
+	Atomic bool `json:"atomic"`
+	// ResumedFrom: bytes a previous, interrupted attempt had already staged
+	// and this call reused instead of pushing them again.
+	ResumedFrom int64 `json:"resumed_from,omitempty"`
+	// Attempts: how many transfers this call needed (1 = no retry).
+	Attempts int    `json:"attempts,omitempty"`
+	Note     string `json:"note,omitempty"`
 }
 
 type SshExecParams struct {
@@ -323,6 +376,8 @@ type SshReadyParams struct {
 
 type SshReadyOut struct {
 	Ready bool `json:"ready"`
+	// Detail explains a false answer without spending an error.
+	Detail string `json:"detail,omitempty"`
 }
 
 type SshShellAsyncParams struct {
@@ -351,11 +406,29 @@ type SshTaskCancelOut struct {
 }
 
 type SshTaskStatusOut struct {
-	Status   string `json:"status"`
-	Output   string `json:"output,omitempty"`
-	ExitCode *int64 `json:"exit_code,omitempty"`
-	TimedOut *bool  `json:"timed_out,omitempty"`
-	Error    string `json:"error,omitempty"`
+	Status    string `json:"status"`
+	Session   string `json:"session_id,omitempty"`
+	ElapsedMS int64  `json:"elapsed_ms,omitempty"`
+	Output    string `json:"output,omitempty"`
+	ExitCode  *int64 `json:"exit_code,omitempty"`
+	TimedOut  *bool  `json:"timed_out,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type SshTaskListParams struct {
+	SessionID string `json:"session_id,omitempty" jsonschema:"Only list tasks belonging to this session."`
+}
+
+type TaskSummary struct {
+	TaskID    string `json:"task_id"`
+	SessionID string `json:"session_id"`
+	Status    string `json:"status"` // running | done | error
+	ElapsedMS int64  `json:"elapsed_ms"`
+	ExitCode  *int64 `json:"exit_code,omitempty"`
+}
+
+type SshTaskListOut struct {
+	Tasks []TaskSummary `json:"tasks"`
 }
 
 type FileEditParams struct {
@@ -464,14 +537,25 @@ type SshAuthAnswerParams struct {
 }
 
 type SshReadStreamParams struct {
-	SessionID  string `json:"session_id"`
-	FromOffset int64  `json:"from_offset" jsonschema:"Absolute stream offset to start reading from. Use the output_start_offset / stream_offset values returned by ssh_shell, or next_offset from a previous ssh_read_stream."`
-	MaxBytes   int64  `json:"max_bytes,omitempty" jsonschema:"Max bytes to return. Default 65536."`
+	SessionID string `json:"session_id"`
+	// Byte cursor (byte mode).
+	FromOffset *int64 `json:"from_offset,omitempty" jsonschema:"Byte cursor: absolute stream offset to start from. Omit to start at the oldest retained byte. Use output_start_offset / stream_offset from ssh_shell, or next_offset from a previous call."`
+	// Line cursor (line mode).
+	FromLine  *int64 `json:"from_line,omitempty" jsonschema:"Line cursor (line mode): 0-based line index within the retained window. Line mode never cuts a line in half and strips ANSI per line."`
+	MaxBytes  int64  `json:"max_bytes,omitempty" jsonschema:"Max bytes to return. Default 65536."`
+	MaxLines  int64  `json:"max_lines,omitempty" jsonschema:"Line mode: return at most this many whole lines. Default 200."`
+	StripANSI *bool  `json:"strip_ansi,omitempty" jsonschema:"Line mode only: strip ANSI escape sequences (default true). Byte mode always returns raw bytes, so offsets stay exact."`
 }
 
 type SshReadStreamOut struct {
-	Content       string `json:"content"`
-	NextOffset    int64  `json:"next_offset"`
+	Content    string `json:"content"`
+	NextOffset int64  `json:"next_offset"`
+	Mode       string `json:"mode"`
+	NextLine   int64  `json:"next_line,omitempty" jsonschema:"Line mode: the line index to pass as from_line next time."`
+	Lines      int64  `json:"lines,omitempty"`
+	// Partial: the returned last line has no newline yet (end of the
+	// currently buffered output). Later output may extend it.
+	Partial       bool   `json:"partial,omitempty"`
 	EOF           bool   `json:"eof"`
 	TruncatedFrom *int64 `json:"truncated_from,omitempty" jsonschema:"Set when bytes before this offset have fallen out of the 1 MiB ring buffer."`
 }
@@ -658,17 +742,72 @@ func execCollect(s *Session, cmd string, timeout time.Duration) ([]byte, []byte,
 
 // ── runCore ─────────────────────────────────────────────────────────────────
 
+// shellLockWait bounds how long a caller waits for a busy shell before being
+// told it is busy. A promoted task can legitimately hold the shell for minutes;
+// an unbounded wait would look like a hang.
+const shellLockWait = 3 * time.Second
+
+// lockWithin acquires mu, giving up after d.
+func lockWithin(mu *sync.Mutex, d time.Duration) bool {
+	if mu.TryLock() {
+		return true
+	}
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		if mu.TryLock() {
+			return true
+		}
+	}
+	return false
+}
+
+// extractOutput turns the stream slice that precedes the end marker into the
+// reported output: noise trimmed, ANSI stripped, tail kept.
+func extractOutput(b []byte, markerOff, cmdStart, maxOutput int64, strip bool) (string, bool) {
+	end := markerOff - cmdStart
+	if end > int64(len(b)) {
+		end = int64(len(b))
+	}
+	s := string(b[:end])
+	for len(s) > 0 && (s[0] == '\r' || s[0] == '\n') {
+		s = s[1:]
+	}
+	s = strings.TrimRightFunc(s, unicode.IsSpace)
+	if strip {
+		s = stripANSI(s)
+	}
+	s = trimOutput(s)
+	truncated := int64(len(s)) > maxOutput
+	return tailChars(s, int(maxOutput)), truncated
+}
+
 // runCore is the shared ssh_shell implementation, also driven by
 // ssh_shell_async tasks.
-func (srv *Server) runCore(s *Session, command string, timeout time.Duration, maxOutput int64, strip bool) (*SshShellOut, error) {
+//
+// adopt=true means: when the command outlives timeout, do not report a
+// failure — the command is still running on the remote shell. Keep the shell
+// locked, keep tracking its output in a task, and return the task id. Without
+// adoption a timed-out command leaves the shell busy and the next ssh_shell
+// call lands in the middle of it.
+func (srv *Server) runCore(s *Session, command string, timeout time.Duration, maxOutput int64, strip, adopt bool) (*SshShellOut, string, error) {
 	if blocked, reason := s.Mode.Check(command); blocked {
-		return nil, invalid(reason)
+		return nil, "", invalid(reason)
 	}
 	if s.Shell != ShellPosix {
-		return nil, invalid(fmt.Sprintf("ssh_shell requires a POSIX-like shell (this session is %s); use ssh_exec for one-shot commands or ssh_type + ssh_expect for interactive work", s.Shell))
+		return nil, "", invalid(fmt.Sprintf("ssh_shell requires a POSIX-like shell (this session is %s); use ssh_exec for one-shot commands or ssh_type + ssh_expect for interactive work", s.Shell))
 	}
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
+	if !lockWithin(&s.ioMu, shellLockWait) {
+		return nil, "", internalMsg(tagf(CodeShellBusy,
+			"session %s is busy: another command still holds the shell (a promoted ssh_shell task, an ssh_shell_async task, or an interactive program). Poll ssh_task_list / ssh_task_status, or use ssh_exec for an isolated one-shot command",
+			s.ID))
+	}
+	locked := true
+	defer func() {
+		if locked {
+			s.ioMu.Unlock()
+		}
+	}()
 	// Let any in-flight output/typing settle.
 	waitScreen(s.Shared, nil, WaitQuiet, 100*time.Millisecond, time.Second)
 
@@ -679,14 +818,14 @@ func (srv *Server) runCore(s *Session, command string, timeout time.Duration, ma
 	// the echoed PRE line contains the format string, only the real printf
 	// output contains the marker.
 	if err := s.Write([]byte(fmt.Sprintf(" __spm_ps1=$PS1; PS1=; stty -echo; printf '__SPM_PRE_%%s__\\n' %s\n", tok))); err != nil {
-		return nil, internalErr(err)
+		return nil, "", internalErr(err)
 	}
 	preTimeout := timeout
 	if preTimeout > 5*time.Second {
 		preTimeout = 5 * time.Second
 	}
 	if !waitStreamContains(s.Shared, start, []byte(preMarker), preTimeout) {
-		return nil, internalMsg("shell did not acknowledge echo toggle: it is busy or an interactive program (vi/passwd/ssh) is running — the scaffolding line may have been consumed by it; inspect with ssh_screen before retrying")
+		return nil, "", internalMsg("shell did not acknowledge echo toggle: it is busy or an interactive program (vi/passwd/ssh) is running — the scaffolding line may have been consumed by it; inspect with ssh_screen before retrying")
 	}
 	// Let the post-PRE prompt redraw finish so it cannot leak into the
 	// captured output region.
@@ -695,17 +834,17 @@ func (srv *Server) runCore(s *Session, command string, timeout time.Duration, ma
 	cmdStart := s.Shared.EndOffset()
 	if s.bracketedPaste {
 		if err := s.Write([]byte("\x1b[200~" + command + "\x1b[201~\n")); err != nil {
-			return nil, internalErr(err)
+			return nil, "", internalErr(err)
 		}
 	} else {
 		if err := s.Write([]byte(command + "\n")); err != nil {
-			return nil, internalErr(err)
+			return nil, "", internalErr(err)
 		}
 	}
 	// Scaffold line (leading space, echo off → invisible, unrecorded)
 	// captures rc BEFORE `stty echo` clobbers $?.
 	if err := s.Write([]byte(fmt.Sprintf(" rc=$?; stty echo; PS1=$__spm_ps1; printf '\\n__SPM_%s_%%d__\\n' $rc\n", tok))); err != nil {
-		return nil, internalErr(err)
+		return nil, "", internalErr(err)
 	}
 
 	deadline := time.Now().Add(timeout)
@@ -729,31 +868,40 @@ func (srv *Server) runCore(s *Session, command string, timeout time.Duration, ma
 	}
 
 	b, endOffset, _ := s.Shared.ReadStream(cmdStart)
-	output := ""
+	var output string
 	var exitCode *int64
 	timedOut := false
+	truncated := false
 	if found {
-		end := markerOff - cmdStart
-		if end > int64(len(b)) {
-			end = int64(len(b))
-		}
-		output = string(b[:end])
-		for len(output) > 0 && (output[0] == '\r' || output[0] == '\n') {
-			output = output[1:]
-		}
-		output = strings.TrimRightFunc(output, unicode.IsSpace)
+		output, truncated = extractOutput(b, markerOff, cmdStart, maxOutput, strip)
 		exitCode = &rc
 	} else {
 		output = strings.TrimRightFunc(string(b), unicode.IsSpace)
+		if strip {
+			output = stripANSI(output)
+		}
+		output = trimOutput(output)
+		truncated = int64(len(output)) > maxOutput
+		output = tailChars(output, int(maxOutput))
 		timedOut = true
 	}
-	if strip {
-		output = stripANSI(output)
+
+	if timedOut && adopt && !s.Shared.EOF() {
+		// The command is still running remotely and its end marker will arrive
+		// later. Hand the shell to a tracker instead of pretending the call
+		// failed: the caller gets a task id it can poll.
+		taskID, entry := srv.addTask(s.ID)
+		locked = false
+		go srv.trackAdoptedTask(s, entry, tok, cmdStart, maxOutput, strip)
+		srv.audit.Log(s.ID, "ssh_shell", map[string]any{
+			"command": command, "timed_out": true, "adopted_task": taskID,
+		})
+		return &SshShellOut{
+			Output: output, TimedOut: true, Truncated: truncated,
+			StreamOffset: endOffset, OutputStartOffset: cmdStart, TaskID: taskID,
+		}, taskID, nil
 	}
-	// Post-strip residue (CRs that followed removed escape sequences).
-	output = trimOutput(output)
-	truncated := int64(len(output)) > maxOutput
-	output = tailChars(output, int(maxOutput))
+
 	srv.audit.Log(s.ID, "ssh_shell", map[string]any{
 		"command":   command,
 		"exit_code": exitCode,
@@ -766,7 +914,39 @@ func (srv *Server) runCore(s *Session, command string, timeout time.Duration, ma
 		Truncated:         truncated,
 		StreamOffset:      endOffset,
 		OutputStartOffset: cmdStart,
-	}, nil
+	}, "", nil
+}
+
+// adoptedTaskCeiling bounds how long a promoted task keeps the shell locked.
+const adoptedTaskCeiling = 30 * time.Minute
+
+// trackAdoptedTask follows a command that outlived its ssh_shell timeout. It
+// owns s.ioMu until the end marker arrives, so no other command can be typed
+// into the running process.
+func (srv *Server) trackAdoptedTask(s *Session, entry *taskEntry, tok string, cmdStart, maxOutput int64, strip bool) {
+	defer s.ioMu.Unlock()
+	deadline := time.Now().Add(adoptedTaskCeiling)
+	for {
+		b, endOffset, _ := s.Shared.ReadStream(cmdStart)
+		if off, rc, ok := findMarker(b, cmdStart, tok); ok {
+			output, truncated := extractOutput(b, off, cmdStart, maxOutput, strip)
+			code := rc
+			entry.complete(&SshShellOut{
+				Output: output, ExitCode: &code, Truncated: truncated,
+				StreamOffset: endOffset, OutputStartOffset: cmdStart,
+			})
+			return
+		}
+		if s.Shared.EOF() {
+			entry.fail("session died while the task was running: " + s.DeathReason())
+			return
+		}
+		if time.Now().After(deadline) {
+			entry.fail(fmt.Sprintf("task still running remotely after %s — the tracker stopped following it; the shell stays locked until the command ends", adoptedTaskCeiling))
+			return
+		}
+		waitNotify(s.Shared, 250*time.Millisecond)
+	}
 }
 
 // waitNotify sleeps until the shared state broadcasts or the timeout elapses.
@@ -904,6 +1084,21 @@ func (srv *Server) sshOpen(ctx context.Context, req *mcp.CallToolRequest, p SshO
 	if p.InteractiveAuth != nil && *p.InteractiveAuth {
 		cp.Gate = NewAuthGate(p.MfaAnswers)
 	}
+	// One target, one session. Opening the same user@host:port twice — via
+	// server= vs host=, or through a resolved ~/.ssh/config alias — is almost
+	// always a mistake: it splits shell state across two shells and burns a
+	// session slot. Say so instead of silently opening a second connection.
+	if target, terr := resolvedTarget(cp); terr == nil && !p.Force {
+		if existing := srv.liveSessionForTarget(target); existing != nil {
+			label := existing.ID
+			if existing.Name != "" {
+				label = fmt.Sprintf("%s (name %q)", existing.ID, existing.Name)
+			}
+			return nil, SshOpenOut{}, invalid(fmt.Sprintf(
+				"%s is already open as session %s. Reuse that session_id, pass force=true to open a second independent shell to the same host, or close it with ssh_close first",
+				target, label))
+		}
+	}
 	opened, err := Open(cp, srv.sessions)
 	var pe *AuthPendingError
 	if err != nil && errors.As(err, &pe) {
@@ -915,9 +1110,85 @@ func (srv *Server) sshOpen(ctx context.Context, req *mcp.CallToolRequest, p SshO
 		return nil, SshOpenOut{AuthID: authID, Prompts: pe.Prompts}, nil
 	}
 	if err != nil {
-		return nil, SshOpenOut{}, internalErr(err)
+		var of *OpenFailure
+		var attempts []OpenAttempt
+		if errors.As(err, &of) {
+			attempts = of.Attempts
+		}
+		return nil, SshOpenOut{}, srv.openFailure(err, attempts, cp, !defaultTrue(p.NoDiagnose))
 	}
 	return nil, srv.finishOpen(opened, p.HostKeyPolicy), nil
+}
+
+// sshReconnect re-establishes a dead session with the credentials it was
+// opened with, keeping the same session_id and name so the caller's bookkeeping
+// stays valid. It is honest about what cannot come back: the remote shell is
+// gone, so cwd, environment, background jobs and port forwards died with it.
+func (srv *Server) sshReconnect(ctx context.Context, req *mcp.CallToolRequest, p SessionParams) (*mcp.CallToolResult, SshOpenOut, error) {
+	s := srv.sessions.Find(p.SessionID)
+	if s == nil {
+		return nil, SshOpenOut{}, invalid(fmt.Sprintf("unknown session '%s'; call ssh_list or ssh_open first", p.SessionID))
+	}
+	params := s.ConnectParams()
+	if params == nil {
+		return nil, SshOpenOut{}, invalid(fmt.Sprintf("session %s was not opened through this server's tool layer, so its credentials are unknown; open a new one with ssh_open", s.ID))
+	}
+	if s.alive.Load() && !s.Shared.EOF() {
+		return nil, SshOpenOut{}, invalid(fmt.Sprintf("session %s is still healthy — reconnecting would throw away a working shell. Close it first if you really mean to replace it", s.ID))
+	}
+	reason := s.DeathReason()
+	if reason == "" {
+		reason = "the session died"
+	}
+	oldID, oldName := s.ID, s.Name
+	srv.sessions.Remove(oldID)
+	s.Close()
+
+	cp := *params
+	cp.Name = oldName
+	cp.Mode = s.Mode // keep the same policy; never silently widen it
+	// MFA cannot be replayed without the user: a reconnect asks for a fresh
+	// handshake against the stored credentials instead of stalling on prompts.
+	cp.Gate = nil
+	opened, err := Open(&cp, srv.sessions)
+	if err != nil {
+		var of *OpenFailure
+		var attempts []OpenAttempt
+		if errors.As(err, &of) {
+			attempts = of.Attempts
+		}
+		return nil, SshOpenOut{}, srv.openFailure(err, attempts, &cp, true)
+	}
+	// Keep the identity the caller already knows.
+	opened.Session.ID = oldID
+	if oldName != "" {
+		opened.Session.Name = oldName
+	}
+	out := srv.finishOpen(opened, "accept-new")
+	out.Note = fmt.Sprintf("reconnected: the previous shell was lost (%s), so cwd, environment, background jobs and port forwards from it are gone; ssh_exec/history state does not carry over", reason)
+	srv.audit.Log(oldID, "ssh_reconnect", map[string]any{"target": out.Target, "previous_death": reason})
+	return nil, out, nil
+}
+
+// resolvedTarget returns the user@host:port ssh_open would actually dial, so
+// session identity is compared after ~/.ssh/config resolution: server="prod"
+// and host=<the same address> collapse onto one target.
+func resolvedTarget(cp *ConnectParams) (string, error) {
+	r, err := resolve(cp)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s@%s:%d", r.user, r.host, r.port), nil
+}
+
+// liveSessionForTarget finds a healthy session already talking to target.
+func (srv *Server) liveSessionForTarget(target string) *Session {
+	for _, s := range srv.sessions.List() {
+		if s.Target == target && s.alive.Load() && !s.Shared.EOF() {
+			return s
+		}
+	}
+	return nil
 }
 
 // finishOpen registers an opened session and builds the tool output.
@@ -936,7 +1207,55 @@ func (srv *Server) finishOpen(opened *Opened, policy string) SshOpenOut {
 		AuthMethod: opened.AuthMethod,
 		Name:       s.Name,
 		Mode:       s.Mode.Label(),
+		Attempts:   opened.Attempts,
 	}
+}
+
+func (srv *Server) sshTaskList(ctx context.Context, req *mcp.CallToolRequest, p SshTaskListParams) (*mcp.CallToolResult, SshTaskListOut, error) {
+	srv.tasksMu.Lock()
+	srv.pruneTasksLocked()
+	type row struct {
+		id string
+		e  *taskEntry
+	}
+	rows := make([]row, 0, len(srv.tasks))
+	for id, e := range srv.tasks {
+		rows = append(rows, row{id, e})
+	}
+	srv.tasksMu.Unlock()
+	sort.Slice(rows, func(i, j int) bool {
+		ni, _ := strconv.Atoi(strings.TrimPrefix(rows[i].id, "t"))
+		nj, _ := strconv.Atoi(strings.TrimPrefix(rows[j].id, "t"))
+		return ni < nj
+	})
+	out := SshTaskListOut{Tasks: []TaskSummary{}}
+	for _, r := range rows {
+		if p.SessionID != "" && r.e.sessionID != p.SessionID {
+			continue
+		}
+		r.e.mu.Lock()
+		status := "running"
+		if r.e.done {
+			if r.e.err != "" {
+				status = "error"
+			} else {
+				status = "done"
+			}
+		}
+		sum := TaskSummary{
+			TaskID:    r.id,
+			SessionID: r.e.sessionID,
+			Status:    status,
+			ElapsedMS: time.Since(r.e.started).Milliseconds(),
+		}
+		if r.e.result != nil && r.e.result.ExitCode != nil {
+			code := *r.e.result.ExitCode
+			sum.ExitCode = &code
+		}
+		r.e.mu.Unlock()
+		out.Tasks = append(out.Tasks, sum)
+	}
+	return nil, out, nil
 }
 
 // prunePendingAuthLocked drops handshakes whose answer window has expired.
@@ -1042,7 +1361,7 @@ func (srv *Server) sshAddServer(ctx context.Context, req *mcp.CallToolRequest, p
 		ProxyJump:  p.ProxyJump,
 		Mode:       p.Mode,
 		Allow:      p.Allow,
-	}, p.Overwrite)
+	}, p.Overwrite != nil && *p.Overwrite)
 	if err != nil {
 		return nil, AddServerOut{}, invalid(err.Error())
 	}
@@ -1057,14 +1376,41 @@ func (srv *Server) sshShell(ctx context.Context, req *mcp.CallToolRequest, p Ssh
 	if err != nil {
 		return nil, nil, err
 	}
-	out, err := srv.runCore(s, p.Command,
+	out, _, err := srv.runCore(s, p.Command,
 		time.Duration(int64Or(&p.TimeoutMS, 30000))*time.Millisecond,
 		int64Or(&p.MaxOutputBytes, 65536),
-		defaultTrue(p.StripANSI))
+		defaultTrue(p.StripANSI), true)
 	if err != nil {
 		return nil, nil, err
 	}
 	return nil, out, nil
+}
+
+// addTask registers a task entry and returns its id. Finished entries are
+// pruned here so a long-lived server does not accumulate one per command.
+func (srv *Server) addTask(sessionID string) (string, *taskEntry) {
+	taskID := fmt.Sprintf("t%d", srv.nextTask.Add(1))
+	entry := &taskEntry{sessionID: sessionID, started: time.Now()}
+	srv.tasksMu.Lock()
+	srv.pruneTasksLocked()
+	srv.tasks[taskID] = entry
+	srv.tasksMu.Unlock()
+	return taskID, entry
+}
+
+// pruneTasksLocked drops finished tasks older than the retention window.
+// Caller holds tasksMu.
+func (srv *Server) pruneTasksLocked() {
+	const retention = 15 * time.Minute
+	cutoff := time.Now().Add(-retention)
+	for id, e := range srv.tasks {
+		e.mu.Lock()
+		done, doneAt := e.done, e.doneAt
+		e.mu.Unlock()
+		if done && !doneAt.IsZero() && doneAt.Before(cutoff) {
+			delete(srv.tasks, id)
+		}
+	}
 }
 
 func (srv *Server) sshShellAsync(ctx context.Context, req *mcp.CallToolRequest, p SshShellAsyncParams) (*mcp.CallToolResult, SshShellAsyncOut, error) {
@@ -1075,27 +1421,17 @@ func (srv *Server) sshShellAsync(ctx context.Context, req *mcp.CallToolRequest, 
 	if s.Shell != ShellPosix {
 		return nil, SshShellAsyncOut{}, invalid(fmt.Sprintf("ssh_shell_async requires a POSIX-like shell (this session is %s); use ssh_exec for one-shot commands or ssh_type + ssh_expect for interactive work", s.Shell))
 	}
-	taskID := fmt.Sprintf("t%d", srv.nextTask.Add(1))
-	entry := &taskEntry{sessionID: s.ID}
-	srv.tasksMu.Lock()
-	srv.tasks[taskID] = entry
-	srv.tasksMu.Unlock()
+	taskID, entry := srv.addTask(s.ID)
 	go func() {
-		out, err := srv.runCore(s, p.Command,
+		out, _, err := srv.runCore(s, p.Command,
 			time.Duration(int64Or(&p.TimeoutMS, 600000))*time.Millisecond,
 			int64Or(&p.MaxOutputBytes, 65536),
-			defaultTrue(p.StripANSI))
-		entry.mu.Lock()
-		defer entry.mu.Unlock()
-		if entry.cancelled {
+			defaultTrue(p.StripANSI), false)
+		if err != nil {
+			entry.fail(err.Error())
 			return
 		}
-		entry.done = true
-		if err != nil {
-			entry.err = err.Error()
-		} else {
-			entry.result = out
-		}
+		entry.complete(out)
 	}()
 	return nil, SshShellAsyncOut{TaskID: taskID}, nil
 }
@@ -1111,7 +1447,7 @@ func (srv *Server) sshTaskStatus(ctx context.Context, req *mcp.CallToolRequest, 
 		}
 		entry.mu.Lock()
 		if entry.done {
-			out := SshTaskStatusOut{}
+			out := SshTaskStatusOut{Session: entry.sessionID, ElapsedMS: time.Since(entry.started).Milliseconds()}
 			if entry.err != "" {
 				out.Status = "error"
 				out.Error = entry.err
@@ -1124,9 +1460,10 @@ func (srv *Server) sshTaskStatus(ctx context.Context, req *mcp.CallToolRequest, 
 			entry.mu.Unlock()
 			return nil, out, nil
 		}
+		sessionID, started := entry.sessionID, entry.started
 		entry.mu.Unlock()
 		if !time.Now().Before(deadline) {
-			return nil, SshTaskStatusOut{Status: "running"}, nil
+			return nil, SshTaskStatusOut{Status: "running", Session: sessionID, ElapsedMS: time.Since(started).Milliseconds()}, nil
 		}
 		select {
 		case <-time.After(100 * time.Millisecond):
@@ -1259,7 +1596,10 @@ func (srv *Server) sshType(ctx context.Context, req *mcp.CallToolRequest, p SshT
 	if err != nil {
 		return nil, SeqOut{}, err
 	}
-	s.ioMu.Lock()
+	if !lockWithin(&s.ioMu, shellLockWait) {
+		return nil, SeqOut{}, internalMsg(tagf(CodeShellBusy,
+			"session %s is busy: another command holds the shell (see ssh_task_list). Typing now would inject text into the running process", s.ID))
+	}
 	defer s.ioMu.Unlock()
 	if err := s.Write([]byte(p.Text)); err != nil {
 		return nil, SeqOut{}, internalErr(err)
@@ -1277,7 +1617,10 @@ func (srv *Server) sshPress(ctx context.Context, req *mcp.CallToolRequest, p Ssh
 	if err != nil {
 		return nil, SeqOut{}, invalid(err.Error())
 	}
-	s.ioMu.Lock()
+	if !lockWithin(&s.ioMu, shellLockWait) {
+		return nil, SeqOut{}, internalMsg(tagf(CodeShellBusy,
+			"session %s is busy: another command holds the shell; a key sent now would go to that process instead of a prompt", s.ID))
+	}
 	defer s.ioMu.Unlock()
 	if err := s.Write(b); err != nil {
 		return nil, SeqOut{}, internalErr(err)
@@ -1308,8 +1651,9 @@ func (srv *Server) sshSignal(ctx context.Context, req *mcp.CallToolRequest, p Ss
 	default:
 		return nil, SentOut{}, invalid(fmt.Sprintf("unknown signal '%s' (sigint|sigquit|sigterm|sigkill|sighup|sigtstp)", p.Signal))
 	}
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
+	// A signal is an SSH protocol request, not PTY input: it must be sendable
+	// while another command holds the shell, because interrupting a stuck
+	// command is exactly when it is needed.
 	if err := s.Channel.Signal(sig); err != nil {
 		return nil, SentOut{}, internalErr(err)
 	}
@@ -1416,7 +1760,9 @@ func (srv *Server) sshReady(ctx context.Context, req *mcp.CallToolRequest, p Ssh
 	if err != nil {
 		return nil, SshReadyOut{}, err
 	}
-	s.ioMu.Lock()
+	if !lockWithin(&s.ioMu, shellLockWait) {
+		return nil, SshReadyOut{Ready: false, Detail: "the shell is busy (a command or a promoted task holds it); use ssh_task_list"}, nil
+	}
 	defer s.ioMu.Unlock()
 	start := s.Shared.EndOffset()
 	tok := randToken()
@@ -1539,7 +1885,9 @@ func (srv *Server) fileWrite(ctx context.Context, req *mcp.CallToolRequest, p Fi
 			return FileWriteOut{}, internalErr(err)
 		}
 		_ = f.Sync()
-		f.Close()
+		if err := f.Close(); err != nil {
+			return FileWriteOut{}, internalErr(err)
+		}
 		srv.audit.Log(s.ID, "file_write", map[string]any{"path": real, "mode": p.Mode, "bytes": len(p.Content)})
 		return FileWriteOut{BytesWritten: int64(len(p.Content))}, nil
 	})
@@ -1753,16 +2101,26 @@ func (srv *Server) fileEdit(ctx context.Context, req *mcp.CallToolRequest, p Fil
 		} else {
 			newContent = strings.Replace(content, p.OldString, p.NewString, 1)
 		}
-		f, err := sc.Create(real)
+		// Publish by rename: a failed write must leave the file as it was.
+		tmp := tempSibling(real)
+		f, err := sc.Create(tmp)
 		if err != nil {
 			return FileEditOut{}, createError(err, real)
 		}
 		if _, err := f.Write([]byte(newContent)); err != nil {
 			f.Close()
+			_ = sc.Remove(tmp)
 			return FileEditOut{}, internalErr(err)
 		}
 		_ = f.Sync()
-		f.Close()
+		if err := f.Close(); err != nil {
+			_ = sc.Remove(tmp)
+			return FileEditOut{}, internalErr(err)
+		}
+		if _, err := publishTemp(sc, tmp, real); err != nil {
+			_ = sc.Remove(tmp)
+			return FileEditOut{}, internalErr(fmt.Errorf("edit could not be published to %s: %w (the file is unchanged)", real, err))
+		}
 		// Context: ±2 lines around the first replacement in the NEW content.
 		lines := strings.Split(newContent, "\n")
 		hitLine := len(strings.Split(newContent[:first], "\n")) - 1
@@ -1795,38 +2153,82 @@ func (srv *Server) sshUpload(ctx context.Context, req *mcp.CallToolRequest, p Tr
 	if err := checkMutation(s, "ssh_upload"); err != nil {
 		return nil, TransferOut{}, err
 	}
-	out, err := sftpGuarded(s, func(sc *sftp.Client) (TransferOut, error) {
+	mode, err := parseVerify(p.Verify)
+	if err != nil {
+		return nil, TransferOut{}, err
+	}
+	local, err := os.Open(p.LocalPath)
+	if err != nil {
+		return nil, TransferOut{}, invalid(fmt.Sprintf("cannot open local file %s: %v", p.LocalPath, err))
+	}
+	defer local.Close()
+	st, err := local.Stat()
+	if err != nil {
+		return nil, TransferOut{}, invalid(fmt.Sprintf("cannot stat local file %s: %v", p.LocalPath, err))
+	}
+	if st.IsDir() {
+		return nil, TransferOut{}, invalid(fmt.Sprintf("%s is a directory; upload one file at a time", p.LocalPath))
+	}
+	size := st.Size()
+	var localSum string
+	if mode == verifySHA256 {
+		if localSum, err = sha256Local(p.LocalPath); err != nil {
+			return nil, TransferOut{}, internalErr(err)
+		}
+	}
+	out, err := sftpGuardedTransfer(s, size, "upload", func(sc *sftp.Client, prog *sftpProgress) (TransferOut, error) {
 		real := realPath(sc, p.RemotePath)
 		pathLock := s.WriteLockFor(real)
 		pathLock.Lock()
 		defer pathLock.Unlock()
-		if fi, err := sc.Stat(real); err == nil {
+		if fi, statErr := sc.Stat(real); statErr == nil {
 			if fi.IsDir() {
 				return TransferOut{}, invalid(fmt.Sprintf("%s is a directory; specify a full file path", real))
 			}
-			fp := Fingerprint{Size: uint64(fi.Size()), Mtime: uint32(fi.ModTime().Unix())}
+			fp := fileFingerprint(fi)
 			if fp.Size > 0 {
 				if err := guardCheck(s, real, fp, "ssh_upload"); err != nil {
 					return TransferOut{}, err
 				}
 			}
 		}
-		local, err := os.Open(p.LocalPath)
-		if err != nil {
-			return TransferOut{}, invalid(fmt.Sprintf("cannot open local file %s: %v", p.LocalPath, err))
+		// One attempt can die on a bad link. Retrying inside the same call is what
+		// turns a dropped transfer into a slow one instead of an error: each
+		// retry resumes from the prefix the server acknowledged.
+		var lastErr error
+		for attempt := 1; attempt <= transferAttempts; attempt++ {
+			if attempt > 1 {
+				if aliveErr := s.CheckAlive(); aliveErr != nil {
+					// The session is gone: no retry can help, and the
+					// diagnosis names the layer that failed.
+					return TransferOut{}, aliveErr
+				}
+				time.Sleep(retryBackoff(attempt))
+				// The old client may be poisoned (pending requests, a dead
+				// channel): drop it and let the next attempt build a clean one.
+				sftpResetClient(s, sc)
+				fresh, sftpErr := s.SFTP()
+				if sftpErr != nil {
+					return TransferOut{}, sftpErr
+				}
+				sc = fresh
+			}
+			res, retryable, err := srv.uploadStaged(s, sc, prog, real, local, size, mode, localSum, retryWorkers(attempt))
+			if err == nil {
+				res.Attempts = attempt
+				srv.audit.Log(s.ID, "ssh_upload", map[string]any{
+					"local_path": p.LocalPath, "remote_path": real, "bytes": res.Bytes,
+					"resumed_from": res.ResumedFrom, "attempts": attempt,
+					"verified": res.Verified, "verify": res.Verify, "atomic": res.Atomic,
+				})
+				return res, nil
+			}
+			lastErr = err
+			if !retryable {
+				return TransferOut{}, err
+			}
 		}
-		defer local.Close()
-		remote, err := sc.Create(real)
-		if err != nil {
-			return TransferOut{}, createError(err, real)
-		}
-		bytes, err := io.Copy(remote, local)
-		remote.Close()
-		if err != nil {
-			return TransferOut{}, internalErr(err)
-		}
-		srv.audit.Log(s.ID, "ssh_upload", map[string]any{"local_path": p.LocalPath, "remote_path": real, "bytes": bytes})
-		return TransferOut{Bytes: bytes}, nil
+		return TransferOut{}, lastErr
 	})
 	if err != nil {
 		return nil, TransferOut{}, err
@@ -1834,29 +2236,188 @@ func (srv *Server) sshUpload(ctx context.Context, req *mcp.CallToolRequest, p Tr
 	return nil, out, nil
 }
 
+// uploadStaged performs ONE attempt: stage, stream, verify, publish. retryable
+// reports whether the failure left a stage a fresh attempt could continue (a
+// transport failure) rather than a property of the request itself.
+func (srv *Server) uploadStaged(s *Session, sc *sftp.Client, prog *sftpProgress,
+	real string, local *os.File, size int64, mode, localSum string, workers int) (TransferOut, bool, error) {
+
+	// Write beside the target, publish by rename: a failed or truncated
+	// transfer can never destroy the working file it was replacing. The
+	// staging name is deterministic and carries a marker naming its source,
+	// so a retry continues what landed and never merges bytes from another
+	// file.
+	staged := stagingSibling(real)
+	meta, err := sourceMeta(local, size)
+	if err != nil {
+		return TransferOut{}, false, internalErr(err)
+	}
+	// Judge the staging file against THIS source before stamping it: writing
+	// the marker first would make every stage look like it belongs to the file
+	// being uploaded.
+	resumed := resumeOffset(sc, staged, meta)
+	if err := writeTransferMeta(sc, staged, meta); err != nil {
+		return TransferOut{}, false, internalErr(fmt.Errorf("cannot record the staging marker for %s: %w", real, err))
+	}
+	remote, err := sc.OpenFile(staged, os.O_RDWR|os.O_CREATE)
+	if err != nil {
+		return TransferOut{}, false, createError(err, real)
+	}
+	if resumed > 0 {
+		// Cut any tail a previous attempt left past its acknowledged prefix,
+		// so the bytes this attempt appends are contiguous.
+		if err := remote.Truncate(resumed); err != nil {
+			remote.Close()
+			return TransferOut{}, false, internalErr(fmt.Errorf("cannot resume %s at byte %d: %w", real, resumed, err))
+		}
+	} else if err := remote.Truncate(0); err != nil {
+		// Nothing to resume from: make sure a stage of unknown provenance is
+		// not still under the file we are about to write from byte zero.
+		remote.Close()
+		return TransferOut{}, false, internalErr(fmt.Errorf("cannot reset the staged copy of %s: %w", real, err))
+	}
+	sent, copyErr := writeStaged(remote, local, size, resumed, workers, prog)
+	written := resumed + sent
+	safe := written
+	if closeErr := remote.Close(); copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		// The staged file may hold acknowledged pages past the gap; cut it back
+		// to the contiguous prefix so the next attempt resumes from a point
+		// that is provably the file's own bytes. Shrink only: an SFTP truncate
+		// to a larger size would extend the stage with zeros, which a later
+		// resume would trust.
+		if stored := stagedBytes(sc, staged); stored > safe {
+			_ = sc.Truncate(staged, safe)
+		}
+		return TransferOut{}, true, internalErr(fmt.Errorf(
+			"upload to %s failed after %d of %d bytes: %w (nothing was published; the destination file is untouched, and the %d bytes staged in %s are kept — retry ssh_upload to resume from there)",
+			real, safe, size, copyErr, safe, staged))
+	}
+	// What the server actually stored decides whether this attempt is a short
+	// write: some servers accept a WRITE, keep less than they were given, and
+	// report success. A short tail is resumable; only a full-size copy that
+	// fails its digest is proven bad.
+	if stagedNow := stagedBytes(sc, staged); stagedNow != size {
+		return TransferOut{}, true, internalMsg(tagf(CodeShortWrite,
+			"upload staged %d of %d bytes for %s, but the server stored only %d of them (the server accepted the stream and did not keep all of it). Nothing was published, the destination file is untouched, and the staged copy %s is kept — retry ssh_upload to resume from %d bytes",
+			written, size, real, stagedNow, staged, stagedNow))
+	}
+	// Verify the staged copy BEFORE publishing: a transfer that cannot prove
+	// itself must not replace the working file at all.
+	verifyMode, note, verr := verifyStaged(s, sc, staged, size, mode, localSum)
+	if verr != nil {
+		_ = sc.Remove(staged)
+		_ = sc.Remove(stagingMetaPath(staged))
+		return TransferOut{}, false, internalMsg(tagf(CodeUnverified,
+			"upload did not publish %s: %v (the destination file is untouched; the staged copy was proven bad and discarded)", real, verr))
+	}
+	atomicPublish, pubErr := publishTemp(sc, staged, real)
+	if pubErr != nil {
+		return TransferOut{}, false, internalErr(fmt.Errorf(
+			"upload wrote %d verified bytes but could not publish them to %s: %w (nothing was published; the destination file is untouched, and the verified copy is kept at %s — retry to finish without re-transferring)",
+			written, real, pubErr, staged))
+	}
+	_ = sc.Remove(stagingMetaPath(staged))
+	fi, statErr := sc.Stat(real)
+	if statErr != nil || fi.Size() != size {
+		return TransferOut{}, false, internalMsg(tagf(CodeUnverified,
+			"upload published %s but the result does not check out (%v); inspect it before relying on it", real, statErr))
+	}
+	// Our own verified bytes are known content: record them so a redeploy is
+	// not blocked by the read-before-write guard.
+	markWritten(s, real, fi)
+	if resumed > 0 {
+		if note != "" {
+			note += "; "
+		}
+		note += fmt.Sprintf("resumed from %d bytes staged by an earlier attempt", resumed)
+	}
+	return TransferOut{
+		Bytes: written, LocalSize: size, RemoteSize: size,
+		ResumedFrom: resumed,
+		Verified:    true, Verify: verifyMode, Atomic: atomicPublish, Note: note,
+	}, false, nil
+}
+
 func (srv *Server) sshDownload(ctx context.Context, req *mcp.CallToolRequest, p TransferParams) (*mcp.CallToolResult, TransferOut, error) {
 	s, err := srv.liveSession(p.SessionID)
 	if err != nil {
 		return nil, TransferOut{}, err
 	}
-	out, err := sftpGuarded(s, func(sc *sftp.Client) (TransferOut, error) {
+	mode, err := parseVerify(p.Verify)
+	if err != nil {
+		return nil, TransferOut{}, err
+	}
+	// Pre-stat: the size drives both the progress ceiling and the expected
+	// byte count we verify against.
+	fi, err := sftpGuarded(s, func(sc *sftp.Client) (os.FileInfo, error) {
+		return sc.Stat(realPath(sc, p.RemotePath))
+	})
+	if err != nil {
+		return nil, TransferOut{}, internalErr(fmt.Errorf("cannot stat %s: %w", p.RemotePath, err))
+	}
+	if fi.IsDir() {
+		return nil, TransferOut{}, invalid(fmt.Sprintf("%s is a directory; download one file at a time", p.RemotePath))
+	}
+	size := fi.Size()
+	out, err := sftpGuardedTransfer(s, size, "download", func(sc *sftp.Client, prog *sftpProgress) (TransferOut, error) {
 		real := realPath(sc, p.RemotePath)
 		remote, err := sc.Open(real)
 		if err != nil {
-			return TransferOut{}, internalErr(err)
+			return TransferOut{}, internalErr(fmt.Errorf("cannot open %s: %w", real, err))
 		}
 		defer remote.Close()
-		local, err := os.Create(p.LocalPath)
+		// Land in a sibling temp file, then rename: an interrupted download
+		// must not leave a half file where a good one used to be.
+		tmp := p.LocalPath + ".spm-part-" + randToken()
+		local, err := os.Create(tmp)
 		if err != nil {
 			return TransferOut{}, invalid(fmt.Sprintf("cannot create local file %s: %v", p.LocalPath, err))
 		}
-		bytes, err := io.Copy(local, remote)
-		local.Close()
-		if err != nil {
-			return TransferOut{}, internalErr(err)
+		written, copyErr := io.CopyBuffer(&progressWriter{w: local, p: prog}, remote, make([]byte, 128*1024))
+		if closeErr := local.Close(); copyErr == nil {
+			copyErr = closeErr
 		}
-		srv.audit.Log(s.ID, "ssh_download", map[string]any{"remote_path": real, "local_path": p.LocalPath, "bytes": bytes})
-		return TransferOut{Bytes: bytes}, nil
+		if copyErr != nil {
+			_ = os.Remove(tmp)
+			return TransferOut{}, internalErr(fmt.Errorf("download of %s failed after %d of %d bytes: %w (the local file is untouched; the partial copy was discarded)", real, written, size, copyErr))
+		}
+		if written != size {
+			_ = os.Remove(tmp)
+			return TransferOut{}, internalMsg(tagf(CodeShortWrite,
+				"download of %s stopped at %d of %d bytes (the server reports %d) — the local file is untouched, retry", real, written, size, size))
+		}
+		// Hash the remote side first, then the local temp: the destination
+		// file is only replaced once the bytes in hand are proven.
+		verifyMode, note := verifySize, ""
+		if mode == verifySHA256 {
+			if sum, tool, hashErr := remoteSHA256(s, real); hashErr != nil {
+				note = "size verified; sha256 unavailable (" + hashErr.Error() + ")"
+			} else if localSum, lerr := sha256Local(tmp); lerr != nil {
+				note = "size verified; cannot hash the local copy (" + lerr.Error() + ")"
+			} else if localSum != sum {
+				_ = os.Remove(tmp)
+				return TransferOut{}, internalMsg(tagf(CodeUnverified,
+					"download of %s did not land: remote %s, local %s (%s) — the file changed while it was being read, or the link corrupted it; the local file is untouched",
+					real, sum, localSum, tool))
+			} else {
+				verifyMode = verifySHA256
+			}
+		}
+		if err := os.Rename(tmp, p.LocalPath); err != nil {
+			_ = os.Remove(tmp)
+			return TransferOut{}, invalid(fmt.Sprintf("download received %d verified bytes but cannot replace %s: %v", written, p.LocalPath, err))
+		}
+		srv.audit.Log(s.ID, "ssh_download", map[string]any{
+			"remote_path": real, "local_path": p.LocalPath, "bytes": written,
+			"verified": true, "verify": verifyMode,
+		})
+		return TransferOut{
+			Bytes: written, LocalSize: written, RemoteSize: size,
+			Verified: true, Verify: verifyMode, Atomic: true, Note: note,
+		}, nil
 	})
 	if err != nil {
 		return nil, TransferOut{}, err
@@ -1876,8 +2437,24 @@ func (srv *Server) sshCopy(ctx context.Context, req *mcp.CallToolRequest, p SshC
 	if err := checkMutation(to, "ssh_copy"); err != nil {
 		return nil, TransferOut{}, err
 	}
+	mode, err := parseVerify(p.Verify)
+	if err != nil {
+		return nil, TransferOut{}, err
+	}
+	// Pre-stat the source: its size drives the ceiling and the post-copy
+	// byte-count check.
+	srcInfo, err := sftpGuarded(from, func(sc *sftp.Client) (os.FileInfo, error) {
+		return sc.Stat(realPath(sc, p.FromPath))
+	})
+	if err != nil {
+		return nil, TransferOut{}, internalErr(fmt.Errorf("cannot stat %s: %w", p.FromPath, err))
+	}
+	if srcInfo.IsDir() {
+		return nil, TransferOut{}, invalid(fmt.Sprintf("%s is a directory; copy one file at a time (use ssh_shell('cp -r') for trees)", p.FromPath))
+	}
+	srcSize := srcInfo.Size()
 	if from.ID == to.ID {
-		out, err := sftpGuarded(from, func(sc *sftp.Client) (TransferOut, error) {
+		out, err := sftpGuardedSize(from, srcSize, "copy", func(sc *sftp.Client) (TransferOut, error) {
 			realFrom := realPath(sc, p.FromPath)
 			realTo := realPath(sc, p.ToPath)
 			if realFrom == realTo {
@@ -1906,17 +2483,42 @@ func (srv *Server) sshCopy(ctx context.Context, req *mcp.CallToolRequest, p SshC
 				return TransferOut{}, internalErr(err)
 			}
 			defer src.Close()
-			dst, err := sc.Create(realTo)
+			tmp := tempSibling(realTo)
+			dst, err := sc.Create(tmp)
 			if err != nil {
 				return TransferOut{}, createError(err, realTo)
 			}
-			bytes, err := io.Copy(dst, src)
-			dst.Close()
-			if err != nil {
-				return TransferOut{}, internalErr(err)
+			written, copyErr := dst.ReadFrom(src)
+			if closeErr := dst.Close(); copyErr == nil {
+				copyErr = closeErr
 			}
-			srv.audit.Log(from.ID, "ssh_copy", map[string]any{"from": realFrom, "to": realTo, "bytes": bytes})
-			return TransferOut{Bytes: bytes}, nil
+			if copyErr != nil {
+				_ = sc.Remove(tmp)
+				return TransferOut{}, internalErr(fmt.Errorf("copy %s -> %s failed after %d of %d bytes: %w (nothing was published; the destination file is untouched)", realFrom, realTo, written, srcSize, copyErr))
+			}
+			if written != srcSize {
+				_ = sc.Remove(tmp)
+				return TransferOut{}, internalMsg(tagf(CodeShortWrite,
+					"copy %s -> %s wrote %d of %d bytes; nothing was published and the destination file is untouched: retry", realFrom, realTo, written, srcSize))
+			}
+			verifyMode, note, verr := copyVerify(from, to, sc, realFrom, tmp, srcSize, mode)
+			if verr != nil {
+				_ = sc.Remove(tmp)
+				return TransferOut{}, internalMsg(tagf(CodeUnverified,
+					"copy did not publish %s: %v (the destination file is untouched; the staged copy was discarded)", realTo, verr))
+			}
+			atomicPublish, pubErr := publishTemp(sc, tmp, realTo)
+			if pubErr != nil {
+				_ = sc.Remove(tmp)
+				return TransferOut{}, internalErr(fmt.Errorf("copy wrote %d bytes but could not publish them to %s: %w (the destination file is untouched)", written, realTo, pubErr))
+			}
+			fiTo, statErr := sc.Stat(realTo)
+			if statErr != nil || fiTo.Size() != srcSize {
+				return TransferOut{}, internalMsg(tagf(CodeUnverified, "copy published %s but the result does not check out (%v)", realTo, statErr))
+			}
+			markWritten(to, realTo, fiTo)
+			srv.audit.Log(from.ID, "ssh_copy", map[string]any{"from": realFrom, "to": realTo, "bytes": written, "verify": verifyMode, "atomic": atomicPublish})
+			return TransferOut{Bytes: written, LocalSize: srcSize, RemoteSize: srcSize, Verified: true, Verify: verifyMode, Atomic: atomicPublish, Note: note}, nil
 		})
 		if err != nil {
 			return nil, TransferOut{}, err
@@ -1925,7 +2527,7 @@ func (srv *Server) sshCopy(ctx context.Context, req *mcp.CallToolRequest, p SshC
 	}
 
 	// Different sessions: two independent SFTP clients, no shared locks.
-	out, err := sftpGuarded(from, func(scFrom *sftp.Client) (TransferOut, error) {
+	out, err := sftpGuardedSize(from, srcSize, "copy", func(scFrom *sftp.Client) (TransferOut, error) {
 		scTo, err := to.SFTP()
 		if err != nil {
 			return TransferOut{}, internalErr(err)
@@ -1959,17 +2561,42 @@ func (srv *Server) sshCopy(ctx context.Context, req *mcp.CallToolRequest, p SshC
 			return TransferOut{}, internalErr(err)
 		}
 		defer src.Close()
-		dst, err := scTo.Create(realTo)
+		tmp := tempSibling(realTo)
+		dst, err := scTo.Create(tmp)
 		if err != nil {
 			return TransferOut{}, createError(err, realTo)
 		}
-		bytes, err := io.Copy(dst, src)
-		dst.Close()
-		if err != nil {
-			return TransferOut{}, internalErr(err)
+		written, copyErr := dst.ReadFrom(src)
+		if closeErr := dst.Close(); copyErr == nil {
+			copyErr = closeErr
 		}
-		srv.audit.Log(from.ID, "ssh_copy", map[string]any{"from": realFrom, "to_session": to.ID, "to": realTo, "bytes": bytes})
-		return TransferOut{Bytes: bytes}, nil
+		if copyErr != nil {
+			_ = scTo.Remove(tmp)
+			return TransferOut{}, internalErr(fmt.Errorf("copy %s -> %s(%s) failed after %d of %d bytes: %w (nothing was published; the destination file is untouched)", realFrom, to.ID, realTo, written, srcSize, copyErr))
+		}
+		if written != srcSize {
+			_ = scTo.Remove(tmp)
+			return TransferOut{}, internalMsg(tagf(CodeShortWrite,
+				"copy %s -> %s(%s) wrote %d of %d bytes; nothing was published and the destination file is untouched: retry", realFrom, to.ID, realTo, written, srcSize))
+		}
+		verifyMode, note, verr := copyVerify(from, to, scTo, realFrom, tmp, srcSize, mode)
+		if verr != nil {
+			_ = scTo.Remove(tmp)
+			return TransferOut{}, internalMsg(tagf(CodeUnverified,
+				"copy did not publish %s: %v (the destination file is untouched; the staged copy was discarded)", realTo, verr))
+		}
+		atomicPublish, pubErr := publishTemp(scTo, tmp, realTo)
+		if pubErr != nil {
+			_ = scTo.Remove(tmp)
+			return TransferOut{}, internalErr(fmt.Errorf("copy wrote %d bytes but could not publish them to %s: %w (the destination file is untouched)", written, realTo, pubErr))
+		}
+		fiTo, statErr := scTo.Stat(realTo)
+		if statErr != nil || fiTo.Size() != srcSize {
+			return TransferOut{}, internalMsg(tagf(CodeUnverified, "copy published %s but the result does not check out (%v)", realTo, statErr))
+		}
+		markWritten(to, realTo, fiTo)
+		srv.audit.Log(from.ID, "ssh_copy", map[string]any{"from": realFrom, "to_session": to.ID, "to": realTo, "bytes": written, "verify": verifyMode, "atomic": atomicPublish})
+		return TransferOut{Bytes: written, LocalSize: srcSize, RemoteSize: srcSize, Verified: true, Verify: verifyMode, Atomic: atomicPublish, Note: note}, nil
 	})
 	if err != nil {
 		return nil, TransferOut{}, err
@@ -2053,23 +2680,163 @@ func (srv *Server) sshReadStream(ctx context.Context, req *mcp.CallToolRequest, 
 	if err != nil {
 		return nil, SshReadStreamOut{}, err
 	}
-	if p.FromOffset < 0 {
+	if p.FromOffset != nil && *p.FromOffset < 0 {
 		return nil, SshReadStreamOut{}, invalid("from_offset must be >= 0")
 	}
-	maxBytes := int64Or(&p.MaxBytes, 65536)
-	b, end, trunc := s.Shared.ReadStream(p.FromOffset)
-	if int64(len(b)) > maxBytes {
-		b = b[:maxBytes]
+	if p.FromLine != nil && *p.FromLine < 0 {
+		return nil, SshReadStreamOut{}, invalid("from_line must be >= 0")
 	}
+	maxBytes := int64Or(&p.MaxBytes, 65536)
+	lineMode := p.FromLine != nil || p.MaxLines > 0
+
+	if !lineMode {
+		from := s.Shared.BaseOffset()
+		if p.FromOffset != nil {
+			from = *p.FromOffset
+		}
+		b, end, trunc := s.Shared.ReadStream(from)
+		if int64(len(b)) > maxBytes {
+			b = b[:maxBytes]
+		}
+		out := SshReadStreamOut{
+			Content:    string(b),
+			NextOffset: from + int64(len(b)),
+			Mode:       "bytes",
+			EOF:        from+int64(len(b)) >= end,
+		}
+		if trunc != nil {
+			out.TruncatedFrom = trunc
+		}
+		return nil, out, nil
+	}
+
+	// Line mode: whole lines only, so a cursor is never mid-line.
+	maxLines := int64Or(&p.MaxLines, 200)
+	base := s.Shared.BaseOffset()
+	startOff := base
+	if p.FromOffset != nil && *p.FromOffset > base {
+		startOff = *p.FromOffset
+	}
+	b, end, trunc := s.Shared.ReadStream(startOff)
+	startLine := int64(0)
+	if p.FromLine != nil {
+		// Advance to the requested line within the retained window.
+		skip, idx := *p.FromLine, 0
+		for skip > 0 {
+			i := bytes.IndexByte(b[idx:], '\n')
+			if i < 0 {
+				idx = len(b)
+				break
+			}
+			idx += i + 1
+			skip--
+		}
+		startOff += int64(idx)
+		b = b[idx:]
+		startLine = *p.FromLine - skip
+	} else {
+		// Snap a byte cursor forward to the next line start.
+		if startOff > base && len(b) > 0 {
+			if prev, _, _ := s.Shared.ReadStream(startOff - 1); len(prev) > 0 && prev[0] != '\n' {
+				i := bytes.IndexByte(b, '\n')
+				if i < 0 {
+					startOff, b = end, nil
+				} else {
+					startOff += int64(i + 1)
+					b = b[i+1:]
+				}
+			}
+		}
+		startLine = countLines(s.Shared, base, startOff)
+	}
+
+	// Collect whole lines, then (at EOF) the unterminated tail.
+	var cut int64
+	var consumed int64
+	partial := false
+	for consumed < maxLines {
+		i := bytes.IndexByte(b[cut:], '\n')
+		if i < 0 {
+			if cut < int64(len(b)) {
+				// An unterminated tail: at EOF it is the last line; on a live
+				// shell it is whatever is buffered so far (usually a prompt).
+				// Return it rather than stalling the cursor forever, and say
+				// so, because more bytes may still extend it.
+				cut = int64(len(b))
+				consumed++
+				partial = true
+			}
+			break
+		}
+		cut += int64(i) + 1
+		consumed++
+		if cut > maxBytes {
+			break
+		}
+	}
+	// Line mode is for reading real output: drop the scaffolding this tool
+	// writes into the PTY (echo toggle, end marker, shell probe), the same
+	// lines the screen model already hides. Offsets still advance over them,
+	// so cursors stay exact.
+	chunk, returned := filterScaffoldLines(string(b[:cut]), defaultTrue(p.StripANSI))
 	out := SshReadStreamOut{
-		Content:    string(b),
-		NextOffset: p.FromOffset + int64(len(b)),
-		EOF:        p.FromOffset+int64(len(b)) >= end,
+		Content:    chunk,
+		NextOffset: startOff + cut,
+		Mode:       "lines",
+		NextLine:   startLine + consumed,
+		Lines:      returned,
+		Partial:    partial,
+		EOF:        startOff+cut >= end,
 	}
 	if trunc != nil {
 		out.TruncatedFrom = trunc
 	}
 	return nil, out, nil
+}
+
+// filterScaffoldLines drops the PTY scaffolding lines from a chunk of whole
+// lines and optionally strips ANSI sequences. It returns the text and how many
+// lines survived.
+func filterScaffoldLines(chunk string, strip bool) (string, int64) {
+	if chunk == "" {
+		return "", 0
+	}
+	var b strings.Builder
+	b.Grow(len(chunk))
+	var kept int64
+	for _, ln := range strings.SplitAfter(chunk, "\n") {
+		if ln == "" {
+			continue
+		}
+		body := strings.TrimRight(ln, "\r\n")
+		if isScaffoldLine(body) {
+			continue
+		}
+		if strip {
+			ln = stripANSI(ln)
+		}
+		b.WriteString(ln)
+		kept++
+	}
+	return b.String(), kept
+}
+
+// countLines counts newlines in [from, to) of the retained window.
+func countLines(s *Shared, from, to int64) int64 {
+	if to <= from {
+		return 0
+	}
+	b, _, _ := s.ReadStream(from)
+	if int64(len(b)) > to-from {
+		b = b[:to-from]
+	}
+	var n int64
+	for _, c := range b {
+		if c == '\n' {
+			n++
+		}
+	}
+	return n
 }
 
 // ── known_hosts ─────────────────────────────────────────────────────────────
@@ -2173,19 +2940,27 @@ func addTool[In, Out any](s *mcp.Server, t *mcp.Tool, h func(context.Context, *m
 func RegisterTools(s *mcp.Server, srv *Server) {
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_open",
-		Description: "Open a persistent SSH shell session (PTY). Auth order: explicit private_key, then SSH agent, then password. Returns session_id used by all other tools. The shell persists: cwd, env, and aliases survive across ssh_shell calls.",
+		Description: "Open a persistent SSH shell session (PTY). Auth order: explicit private_key, then SSH agent, then password. Returns session_id used by all other tools. The shell persists: cwd, env, and aliases survive across ssh_shell calls. Refuses when a live session to the same user@host:port already exists (names the existing one; pass force=true for a second independent shell). Transport faults are retried automatically and every attempt is reported; on a transport-class failure the error carries a layer-by-layer probe ladder with a verdict.",
 	}, srv.sshOpen)
+	addTool(s, &mcp.Tool{
+		Name:        "ssh_diagnose",
+		Description: "Diagnose connectivity layer by layer: dns -> tcp (N attempts, measures loss) -> SSH banner -> key exchange -> host key -> auth -> shell, each timed, ending in a verdict that names the broken layer and who to blame. With session_id it diagnoses an OPEN session instead (keepalive round trip, channel setup, SFTP subsystem) and answers \"is the session dead or is the network dead?\". Use this instead of hand-writing TCP/banner probes: it returns per-layer latency, connect loss, and the SSH version string in one call.",
+	}, srv.sshDiagnose)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_close",
 		Description: "Close a session: terminates the shell channel and drops SFTP. Idempotent only for known ids.",
 	}, srv.sshClose)
+	addTool(s, &mcp.Tool{
+		Name:        "ssh_reconnect",
+		Description: "Re-establish a DEAD session using the credentials it was opened with (no need to re-supply a password or key). Keeps the same session_id and name. Only works on a session that is already dead — a healthy session is refused, because reconnecting would throw away a working shell. The remote shell state does not survive: cwd, environment, background jobs and port forwards from the old shell are gone.",
+	}, srv.sshReconnect)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_list_servers",
 		Description: "List configured servers from ~/.ssh-pty-mcp/servers.toml and Host aliases from ~/.ssh/config (passwords never shown). Open one with ssh_open(server=\"name\").",
 	}, srv.sshListServers)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_add_server",
-		Description: "Add or replace a server in ~/.ssh-pty-mcp/servers.toml (the file ssh_open(server=...) reads). Other entries are preserved; existing content keeps its encoding but is normalized to UTF-8 on write. Use this instead of hand-editing config: it validates the name and mode and keeps the file parseable. Pass overwrite=true to replace an existing entry; passwords are stored in plaintext (chmod 600 on Unix).",
+		Description: "Add or replace a server in ~/.ssh-pty-mcp/servers.toml (the file ssh_open(server=...) reads). Other entries are preserved; existing content keeps its encoding but is normalized to UTF-8 on write. Use this instead of hand-editing config: it validates the name and mode and keeps the file parseable. overwrite is optional — omit it when adding a new entry; pass overwrite=true only to replace an existing one. passwords are stored in plaintext (chmod 600 on Unix).",
 	}, srv.sshAddServer)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_list",
@@ -2193,7 +2968,7 @@ func RegisterTools(s *mcp.Server, srv *Server) {
 	}, srv.sshList)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_shell",
-		Description: "Run a command in the persistent shell and return clean output + exit code. Persistent shell: cwd/env/aliases survive across calls; `exit`/`logout` KILLS the whole session (open a new one). For system monitoring prefer batch commands (top -b -n 1, ps aux --sort=-%cpu | head) over interactive TUIs. PRECONDITION: the shell must be at a prompt — if you used ssh_type/ssh_press to start a long-running or interactive command (vi, passwd, ssh...), first confirm it finished via ssh_expect/ssh_screen, or use ssh_exec instead (stateless, never queues behind the shell). On timeout returns partial output with timed_out=true (the command keeps running).",
+		Description: "Run a command in the persistent shell and return clean output + exit code. Persistent shell: cwd/env/aliases survive across calls; `exit`/`logout` KILLS the whole session (open a new one). For system monitoring prefer batch commands (top -b -n 1, ps aux --sort=-%cpu | head) over interactive TUIs. PRECONDITION: the shell must be at a prompt — if you used ssh_type/ssh_press to start a long-running or interactive command (vi, passwd, ssh...), first confirm it finished via ssh_expect/ssh_screen, or use ssh_exec instead (stateless, never queues behind the shell). On timeout the command is NOT killed: the call returns partial output plus a task_id, the shell stays locked, and the rest of the output keeps being tracked — poll ssh_task_status(task_id) rather than retrying. If the shell is held by another command you get E_SHELL_BUSY immediately instead of a hang.",
 	}, srv.sshShell)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_type",
@@ -2225,11 +3000,11 @@ func RegisterTools(s *mcp.Server, srv *Server) {
 	}, srv.fileWrite)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_upload",
-		Description: "Upload a local file to the remote host via SFTP (binary-safe). Overwriting an existing remote file requires a prior full file_read of it (read-before-write guard).",
+		Description: "Upload a local file to the remote host via SFTP (binary-safe). Resumable: bytes the server acknowledged are staged at a deterministic side path (.<name>.spm-part) with a marker naming their source, so a dropped connection does not throw away the transfer — the same call retries (up to 3 attempts, each resuming from the acknowledged prefix with a narrower pipeline), and if every attempt fails the bytes stay staged for a later retry of the same file. Nothing is ever published unless the staged copy verifies against the source; the data is renamed into place, so a failed, stalled or truncated transfer never damages the file it was replacing. The result states bytes/resumed_from/attempts/verified/verify/atomic. Bounded by progress, not by file size: no data for 20s means stalled, and a slow link gets a size-derived ceiling instead of a fixed hour. Overwriting an existing remote file requires a prior full file_read of it (read-before-write guard), but rewriting a file this server just wrote does not.",
 	}, srv.sshUpload)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_download",
-		Description: "Download a remote file to the local machine via SFTP (binary-safe, no size limit, no guard).",
+		Description: "Download a remote file to the local machine via SFTP (binary-safe, no size limit, no guard). Lands in a temp sibling and is renamed into place, so an interrupted download never leaves a half file where a good one was. Reports verified/verify/atomic.",
 	}, srv.sshDownload)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_exec",
@@ -2241,19 +3016,23 @@ func RegisterTools(s *mcp.Server, srv *Server) {
 	}, srv.sshReady)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_shell_async",
-		Description: "Start a command in the persistent shell without blocking; returns task_id. Poll with ssh_task_status (optionally with wait_ms), interrupt with ssh_task_cancel. Same semantics as ssh_shell (state persists, at-prompt precondition; `exit` in the command KILLS the whole session, not just the task); the task holds the shell until done, so avoid other ssh_shell calls in the meantime (ssh_exec, ssh_screen, ssh_expect, file tools remain usable).",
+		Description: "Start a command in the persistent shell without blocking; returns task_id. Same semantics as ssh_shell (state persists, at-prompt precondition; `exit` in the command KILLS the whole session, not just the task). It QUEUES, it does not block other tools: only one command runs in the shell at a time and the task holds the shell until it finishes, while ssh_exec / ssh_screen / ssh_expect / file and transfer tools stay usable. You rarely need this explicitly — ssh_shell promotes itself to a task when it times out. Poll with ssh_task_status(wait_ms), list everything with ssh_task_list, interrupt with ssh_task_cancel.",
 	}, srv.sshShellAsync)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_task_status",
-		Description: "Check a background task started by ssh_shell_async. With wait_ms > 0, blocks until the task completes or the wait elapses. Returns status running/done/error plus output and exit_code when finished.",
+		Description: "Check a background task (from ssh_shell_async, or a command ssh_shell promoted on timeout). With wait_ms > 0 it blocks until the task finishes or the wait elapses: prefer one call with wait_ms over polling in a loop. Returns status running/done/error plus output, exit_code and elapsed time.",
 	}, srv.sshTaskStatus)
+	addTool(s, &mcp.Tool{
+		Name:        "ssh_task_list",
+		Description: "List background tasks for this server (optionally one session): task_id, session, running/done/error, elapsed, exit code. Use it when you lost a task_id or want to know what still holds a shell. Finished tasks are dropped after 15 minutes.",
+	}, srv.sshTaskList)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_task_cancel",
 		Description: "Cancel a running ssh_shell_async task: sends SIGINT (ctrl+c) to the remote foreground command and stops the local wait. The session stays alive and usable. A command ignoring SIGINT keeps running remotely — follow up with ssh_shell('kill -<SIG> <pid>') if needed.",
 	}, srv.sshTaskCancel)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_copy",
-		Description: "Copy a file directly between two SSH sessions (possibly different hosts), streamed through this server — no local disk staging. Overwriting an existing destination requires a prior full file_read of it on the destination session (read-before-write guard). Same-host copies are simpler via ssh_shell('cp -r a b').",
+		Description: "Copy a file directly between two SSH sessions (possibly different hosts), streamed through this server — no local disk staging. The destination is written to a temp sibling and renamed into place (a failed copy never damages the existing file) and verified by size (sha256 when both sides have a hashing tool). Overwriting an existing destination requires a prior full file_read of it on the destination session (read-before-write guard). Same-host copies are simpler via ssh_shell('cp -r a b').",
 	}, srv.sshCopy)
 	addTool(s, &mcp.Tool{
 		Name:        "file_edit",
@@ -2297,6 +3076,6 @@ func RegisterTools(s *mcp.Server, srv *Server) {
 	}, srv.sshAuthAnswer)
 	addTool(s, &mcp.Tool{
 		Name:        "ssh_read_stream",
-		Description: "Page through the session's raw output stream by absolute offsets (the paging companion to ssh_shell). ssh_shell returns only the output TAIL plus output_start_offset/stream_offset; read the full output forward with repeated ssh_read_stream(from_offset=next_offset). The buffer keeps the last 1 MiB; truncated_from reports when older bytes are gone.",
+		Description: "Page through the session's raw output stream. Byte mode: absolute offsets, raw bytes, exact (from_offset + next_offset) — the paging companion to ssh_shell, which returns only the output TAIL plus output_start_offset/stream_offset. Line mode (max_lines, or from_line): returns only WHOLE lines — never cuts a line in half, snaps a byte cursor forward to the next line start, strips ANSI per line, and returns next_line as the cursor; use it for journalctl/ps/ls-style output. The buffer keeps the last 1 MiB; truncated_from reports when older bytes are gone.",
 	}, srv.sshReadStream)
 }

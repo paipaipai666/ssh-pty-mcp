@@ -40,27 +40,43 @@ go build -o ssh-pty-mcp .
 
 | Tool | Purpose |
 |---|---|
-| `ssh_open` / `ssh_close` / `ssh_list` | Session lifecycle (key / SSH-agent / password / interactive MFA auth, `~/.ssh/config` resolution, known_hosts accept-new, optional session alias) |
+| `ssh_open` / `ssh_close` / `ssh_list` | Session lifecycle (key / SSH-agent / password / interactive MFA auth, `~/.ssh/config` resolution, known_hosts accept-new, optional session alias). One target, one session: a second `ssh_open` to the same `user@host:port` is refused unless `force=true`. Transient transport faults are retried and each attempt is reported |
+| `ssh_reconnect` | Re-establish a dead session with its stored credentials, keeping the same session_id and name (shell state — cwd, env, jobs, forwards — is gone, and the result says so) |
+| `ssh_diagnose` | Layer-by-layer connectivity verdict: dns → tcp (N attempts, measures loss) → banner → kex → host key → auth → shell, each timed. With `session_id` it answers "is the session dead or the network dead?" (keepalive round trip, channel setup, SFTP subsystem). `ssh_open` runs it automatically on transport-class failures |
 | `ssh_auth_answer` | Complete a pending `ssh_open` that surfaced MFA/keyboard-interactive prompts (`interactive_auth=true`) |
 | `ssh_add_server` / `ssh_list_servers` | Add/replace entries in `servers.toml` (validated, preserves other content) and list the registry |
-| `ssh_shell` | Run a command in the persistent shell; returns clean output + exit code |
-| `ssh_shell_async` / `ssh_task_status` / `ssh_task_cancel` | Background a persistent-shell command; poll or cancel it |
+| `ssh_shell` | Run a command in the persistent shell; returns clean output + exit code. A command that outlives `timeout_ms` is not killed: it is promoted to a task (`task_id`) and keeps running, with the shell still locked |
+| `ssh_shell_async` / `ssh_task_status` / `ssh_task_list` / `ssh_task_cancel` | Background a persistent-shell command; wait on it, list tasks, or cancel it. Finished tasks are pruned after 15 minutes |
 | `ssh_exec` | One-shot stateless exec channel (protocol exit status, split stdout/stderr, isolated from the shell; safest path for multi-line/heredoc) |
 | `ssh_ready` | Probe whether the shell is at a prompt |
 | `ssh_type` / `ssh_press` / `ssh_signal` | Type text, press named keys (`ctrl+c`, `f5`, `up`...), send signals |
 | `ssh_expect` / `ssh_screen` | Wait for a regex on stream/screen; read the rendered screen (full or `tail_lines`) |
-| `ssh_read_stream` | Page through raw output by absolute offsets — `ssh_shell` returns only the output tail plus `output_start_offset`; walk forward with `next_offset` to read it all |
+| `ssh_read_stream` | Page through the raw output stream. Byte mode: absolute offsets (`output_start_offset` → `next_offset`). Line mode (`max_lines`/`from_line`): whole lines only, never cuts a line in half, strips ANSI per line — best for `journalctl`-style output |
 | `ssh_resize` | Resize the PTY (cols x rows) so wide TUI programs render fully |
 | `ssh_forward_open` / `ssh_forward_close` / `ssh_forward_list` | Port forwards: `local` (-L), `remote` (-R), `dynamic` (SOCKS5 -D) |
 | `ssh_known_hosts` | List or remove entries in the local `~/.ssh/known_hosts` (recovery when a host key changes) |
-| `file_read` / `file_write` / `file_edit` / `file_mkdir` / `file_list` / `file_stat` | SFTP file ops. `file_write(overwrite)`, overwrites via `ssh_upload`/`ssh_copy`, and `file_edit` require prior read coverage — enforced. All SFTP calls are watchdog-bounded |
-| `ssh_upload` / `ssh_download` / `ssh_copy` | SFTP transfers. Overwriting an existing remote file requires a prior full `file_read` (read-before-write guard) |
+| `file_read` / `file_write` / `file_edit` / `file_mkdir` / `file_list` / `file_stat` | SFTP file ops. `file_write(overwrite)`, overwrites via `ssh_upload`/`ssh_copy`, and `file_edit` require prior read coverage — enforced. `file_edit` publishes by rename, so a failed edit leaves the file untouched. All SFTP calls are watchdog-bounded |
+| `ssh_upload` / `ssh_download` / `ssh_copy` | SFTP transfers that publish atomically: data goes to a sibling temp file, is verified against the source (size by default, `verify=sha256` optional), and only then renamed into place — a failed, stalled or truncated transfer cannot damage the file it was replacing, and the result reports `bytes/verified/verify/atomic`. Bounded by progress (20s with no data = stalled), not by file size. **`ssh_upload` is resumable**: acknowledged bytes are staged at `.<name>.spm-part` with a source marker, so one call retries up to 3 attempts (each resuming from the acknowledged prefix with a narrower pipeline) and a failed call leaves those bytes for the next attempt on the same file; staged bytes from a different file are never merged in. Overwriting someone else's remote file still requires a prior full `file_read`; a retry after your own upload does not |
 
 MFA: pass `interactive_auth=true` to `ssh_open` (with optional preloaded
 `mfa_answers`). When the server prompts, `ssh_open` returns `auth_id` +
 `prompts` instead of a session; feed the answers to `ssh_auth_answer` to
 finish opening. Without the flag, keyboard-interactive prompts are answered
 with the password as before.
+
+## Failure codes
+
+Every failure carries a stable code in the message, so an agent can decide what
+to do without parsing prose: `E_DNS`, `E_DIAL_TIMEOUT`, `E_DIAL_REFUSED`,
+`E_PATH_LOSSY` (some TCP connects timed out), `E_NOT_SSH` (port open, no banner),
+`E_KEX`, `E_HOSTKEY`, `E_AUTH`, `E_SHELL`, `E_SHELL_BUSY` (another command holds
+the shell), `E_TRANSPORT_RESET`, `E_TRANSPORT_BLACKHOLE` (keepalive unanswered —
+the TCP path is dead but nobody said so), `E_STALLED` (a transfer stopped
+moving), `E_SHORT_WRITE`, `E_UNVERIFIED`, `E_TIMEOUT_LOCAL`.
+
+The distinction that matters most: `E_TRANSPORT_*` means nothing was sent and
+the session must be re-established (`ssh_reconnect`), while a command-level
+failure means the session is fine.
 
 ## Behavior notes
 
@@ -69,8 +85,25 @@ with the password as before.
   hops a single SSH handshake must carry the whole credential chain —
   x/crypto/ssh does not say which method won — so `auth_method` reports
   `unknown` whenever `proxy_jump` is used.
+- Keepalive runs every 15s with a 10s per-request deadline and dies after 3
+  misses. The deadline is the point: without it a blackholed TCP connection
+  blocks the ping forever and the session keeps looking alive.
 - A timed-out `ssh_exec` closes its channel, which makes OpenSSH reap the
   remote child — no leaked processes (the docker e2e asserts this).
+- A timed-out `ssh_shell` does the opposite on purpose: the command keeps
+  running, the shell stays locked, and the call returns a `task_id` for the
+  rest of its output (`ssh_task_status`). Watching a long command never means
+  racing it.
+- `ssh_diagnose` sends credentials only when asked: `transport_only=true`
+  stops after the banner, and `ssh_open` probes automatically only for
+  transport-class failures (never for auth, to avoid burning `MaxAuthTries`).
+- Line-mode `ssh_read_stream` drops this tool's own PTY scaffolding (echo
+  toggle, end marker, shell probe) so log paging shows the command's output.
+  A trailing line with no newline yet is returned with `partial=true` instead
+  of stalling the cursor; a `next_offset` always advances.
+- SFTP clients enable concurrent writes, so a 6 MiB upload pipelines packets
+  instead of paying one round trip per 32 KiB (measured 9.2s → 0.7s to a
+  Docker-hosted sshd). Offsets are explicit, so the file is identical.
 - Unknown tool arguments are ignored rather than rejected.
 
 ## Audit log
@@ -169,12 +202,38 @@ PowerShell, `ver` on cmd), so readiness checks work on Windows too.
 cd go
 go test ./...                                 # unit tests + in-process SSH e2e
 SPM_E2E=1 go test -run TestE2EDocker -v .     # full docker e2e (real sshd)
+SPM_E2E=1 go test -run TestE2EIntegrity -v .  # integrity/diagnosis e2e (real sshd)
+SPM_E2E=1 go test -run TestE2ECore -v .       # core-behaviour e2e (real sshd)
 ```
 
 The docker e2e drives a real sshd (and a PowerShell container) through 39
 scenarios: shell persistence, TUI screen/press, the read-before-write guard,
 ProxyJump chains (bastion alias and open-session alias), accept-new host-key
 refusal, security modes, session limits, and the audit trail.
+
+Everything in that list that does not need docker from inside the test also runs
+in `TestE2ECore` against **any** target — 12 scenarios: PTY persistence and
+exit codes, interactive prompts, the screen model + virtual keyboard, readonly
+and restricted modes (segment and substitution bypass included), session limits,
+ProxyJump through an *open session*, local and remote forwards, the host-key
+cycle (mismatch refused → `ssh_known_hosts remove` → accept-new learns), the
+`servers.toml` registry (with `overwrite` omitted, then refused, then `true`),
+and the audit trail. What stays docker-only: the PowerShell container, the
+two-container bastion, and the `docker exec` scenarios.
+
+`TestE2EIntegrity` covers what the in-process fake shell cannot: 6 MiB upload
+published atomically with a remote `sha256sum` as independent proof, redeploy
+without a re-read, the guard still firing after a foreign change,
+timeout→task promotion with a real `sleep`, line paging of `seq 3000`, the
+ladder against a live session and a fresh connect, and reconnect after `exit`.
+Both suites can target a pre-existing server, which is useful when the test
+process has no docker API access:
+
+```sh
+docker run -d --rm -P spm-e2e                  # note the published port
+SPM_E2E=1 SPM_E2E_HOST=127.0.0.1 SPM_E2E_PORT=32768 \
+  go test -run 'TestE2ECore|TestE2EIntegrity' -v .
+```
 
 ## Local sandbox + WAN simulation
 
