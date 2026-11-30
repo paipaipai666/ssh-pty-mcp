@@ -538,6 +538,26 @@ func TestTransferCeilingScalesWithSize(t *testing.T) {
 	}
 }
 
+// A quiet command emits nothing, so the runner's wait only ends on its own
+// timeout — which used to be the whole task timeout. Cancellation has to wake
+// that wait, or the shell stays locked after a cancel.
+func TestCancelledWaitDoesNotSleepOutItsTimeout(t *testing.T) {
+	s := NewShared(24, 80)
+	cancel := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		waitNotifyOrCancel(s, 30*time.Second, cancel)
+		close(done)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(cancel)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a cancelled wait kept sleeping until its full timeout")
+	}
+}
+
 // Cancelling a task must reach its runner. The runner (not the canceller) owns
 // the interrupt: only it knows the marker token whose scaffold a ^C destroys, so
 // only it can re-arm the shell and free the lock. This pins that handoff.

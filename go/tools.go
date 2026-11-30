@@ -921,7 +921,7 @@ func (srv *Server) runCore(s *Session, command string, timeout time.Duration, ma
 			}
 		}
 		if remaining := time.Until(deadline); remaining > 0 {
-			waitNotify(s.Shared, remaining)
+			waitNotifyOrCancel(s.Shared, remaining, cancel)
 		} else {
 			break
 		}
@@ -1017,18 +1017,26 @@ func (srv *Server) trackAdoptedTask(s *Session, entry *taskEntry, tok string, cm
 			entry.fail(fmt.Sprintf("task still running remotely after %s — the tracker stopped following it; the shell stays locked until the command ends", adoptedTaskCeiling))
 			return
 		}
-		waitNotify(s.Shared, 250*time.Millisecond)
+		waitNotifyOrCancel(s.Shared, 250*time.Millisecond, entry.cancel)
 	}
 }
 
 // waitNotify sleeps until the shared state broadcasts or the timeout elapses.
 func waitNotify(s *Shared, d time.Duration) {
+	waitNotifyOrCancel(s, d, nil)
+}
+
+// waitNotifyOrCancel is waitNotify that also wakes when cancel fires. A quiet
+// command produces no output, so without this a long wait would never notice a
+// cancellation and the shell would stay locked for the rest of its timeout.
+func waitNotifyOrCancel(s *Shared, d time.Duration, cancel <-chan struct{}) {
 	ch := s.NotifyChan()
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-ch:
 	case <-timer.C:
+	case <-cancel:
 	}
 }
 
