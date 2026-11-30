@@ -638,6 +638,21 @@ func TestOpenRefusesDuplicateTarget(t *testing.T) {
 	if out.SessionID == "" || out.SessionID == first.SessionID {
 		t.Fatalf("expected a distinct session, got %q (first %q)", out.SessionID, first.SessionID)
 	}
+	// A name clash must be reported as such even while several sessions to
+	// the target exist: the name check runs before the target check, so the
+	// caller gets the error it can act on.
+	named := params
+	named.Name = "dup"
+	if _, _, err := srv.sshOpen(context.Background(), nil, named); err != nil {
+		t.Fatalf("naming a second session should be allowed: %v", err)
+	}
+	_, _, err = srv.sshOpen(context.Background(), nil, named)
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("expected the name clash, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "already open") {
+		t.Fatalf("the duplicate-target refusal must not mask a name clash: %v", err)
+	}
 }
 
 // A blackholed TCP path (requests accepted, never answered) must be detected

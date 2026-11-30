@@ -75,6 +75,11 @@ func e2eOpenParams(port int) SshOpenParams {
 		UseAgent:      ptr(false),
 		UseSSHConfig:  ptr(false),
 		HostKeyPolicy: "off",
+		// These scenarios deliberately keep several sessions to the same
+		// target open at once (naming, modes, session limits, registry
+		// entries). The duplicate-target refusal has its own unit test
+		// (TestOpenRefusesDuplicateTarget), so the harness opts out of it.
+		Force: true,
 	}
 }
 
