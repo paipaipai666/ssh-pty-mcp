@@ -538,6 +538,35 @@ func TestTransferCeilingScalesWithSize(t *testing.T) {
 	}
 }
 
+// Cancelling a task must reach its runner. The runner (not the canceller) owns
+// the interrupt: only it knows the marker token whose scaffold a ^C destroys, so
+// only it can re-arm the shell and free the lock. This pins that handoff.
+func TestTaskCancelSignalsTheRunner(t *testing.T) {
+	srv := NewServer(&SessionManager{}, NewAuditLog(t.TempDir()+"/audit.jsonl"), 16)
+	taskID, entry := srv.addTask("sX")
+
+	seen := make(chan struct{})
+	go func() {
+		<-entry.cancel
+		close(seen)
+	}()
+
+	_, out, err := srv.sshTaskCancel(context.Background(), nil, SshTaskCancelParams{TaskID: taskID})
+	if err != nil || !out.Cancelled {
+		t.Fatalf("cancel accepted: %+v %v", out, err)
+	}
+	select {
+	case <-seen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the runner was never told to interrupt the command")
+	}
+	// Cancelling twice must be harmless and must not report a second cancel.
+	_, again, err := srv.sshTaskCancel(context.Background(), nil, SshTaskCancelParams{TaskID: taskID})
+	if err != nil || again.Cancelled {
+		t.Fatalf("second cancel should be a no-op: %+v %v", again, err)
+	}
+}
+
 // A command that outlives its timeout is tracked to completion instead of being
 // abandoned: the tracker owns the shell lock and fills in the task's result.
 func TestAdoptedTaskTracksToCompletion(t *testing.T) {

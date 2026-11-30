@@ -67,7 +67,16 @@ type taskEntry struct {
 	result    *SshShellOut
 	err       string
 	cancelled bool
+	// cancel asks the runner to interrupt the remote command. It is closed
+	// exactly once (cancelOnce) so cancel and a second cancel cannot panic;
+	// the runner owns the interrupt itself, because only it knows the token
+	// whose scaffold has to be re-queued after the tty flush.
+	cancel     chan struct{}
+	cancelOnce sync.Once
 }
+
+// signalCancel asks the runner to stop the remote command. Safe to repeat.
+func (e *taskEntry) signalCancel() { e.cancelOnce.Do(func() { close(e.cancel) }) }
 
 // complete stores a task's outcome (no-op once cancelled).
 func (e *taskEntry) complete(out *SshShellOut) {
@@ -747,6 +756,16 @@ func execCollect(s *Session, cmd string, timeout time.Duration) ([]byte, []byte,
 // an unbounded wait would look like a hang.
 const shellLockWait = 3 * time.Second
 
+const (
+	// cancelSettle lets the line discipline deliver the interrupt — which is
+	// also what flushes the queued scaffold — before the scaffold is re-armed.
+	cancelSettle = 120 * time.Millisecond
+	// cancelGrace bounds how long a cancelled task may keep the shell locked
+	// while the interrupt unwinds. It stays under shellLockWait so the caller
+	// that cancelled can run its next command without being told it is busy.
+	cancelGrace = 2 * time.Second
+)
+
 // lockWithin acquires mu, giving up after d.
 func lockWithin(mu *sync.Mutex, d time.Duration) bool {
 	if mu.TryLock() {
@@ -782,6 +801,27 @@ func extractOutput(b []byte, markerOff, cmdStart, maxOutput int64, strip bool) (
 	return tailChars(s, int(maxOutput)), truncated
 }
 
+// shellScaffold is the invisible line queued right after a command: it puts
+// $? into rc, restores echo and the prompt, and prints the end marker. It is
+// queued BEFORE the command finishes, so a terminal interrupt can destroy it —
+// the line discipline flushes unread input when it delivers ^C. That is why a
+// cancelled task re-sends exactly this line (see interruptAndRearm).
+func shellScaffold(tok string) string {
+	return fmt.Sprintf(" rc=$?; stty echo; PS1=$__spm_ps1; printf '\\n__SPM_%s_%%d__\\n' $rc\n", tok)
+}
+
+// interruptAndRearm stops the remote foreground command and puts the shell
+// back into a state the runner can finish from. Ctrl-C alone is not enough:
+// it flushes the queued scaffold, so the runner would wait for an end marker
+// that can never arrive and the shell would stay locked until its timeout.
+func interruptAndRearm(s *Session, tok string) {
+	_ = s.Write([]byte{0x03})
+	// Give the line discipline a moment to deliver the interrupt (which is
+	// what flushes the queue) before re-queuing the scaffold.
+	time.Sleep(cancelSettle)
+	_ = s.Write([]byte(shellScaffold(tok)))
+}
+
 // runCore is the shared ssh_shell implementation, also driven by
 // ssh_shell_async tasks.
 //
@@ -790,7 +830,11 @@ func extractOutput(b []byte, markerOff, cmdStart, maxOutput int64, strip bool) (
 // locked, keep tracking its output in a task, and return the task id. Without
 // adoption a timed-out command leaves the shell busy and the next ssh_shell
 // call lands in the middle of it.
-func (srv *Server) runCore(s *Session, command string, timeout time.Duration, maxOutput int64, strip, adopt bool) (*SshShellOut, string, error) {
+//
+// cancel delivers ssh_task_cancel: the remote command is interrupted, the
+// scaffold is re-armed, and the wait is shortened so the shell cannot stay
+// locked for the whole timeout after a cancel.
+func (srv *Server) runCore(s *Session, command string, timeout time.Duration, maxOutput int64, strip, adopt bool, cancel <-chan struct{}) (*SshShellOut, string, error) {
 	if blocked, reason := s.Mode.Check(command); blocked {
 		return nil, "", invalid(reason)
 	}
@@ -843,11 +887,12 @@ func (srv *Server) runCore(s *Session, command string, timeout time.Duration, ma
 	}
 	// Scaffold line (leading space, echo off → invisible, unrecorded)
 	// captures rc BEFORE `stty echo` clobbers $?.
-	if err := s.Write([]byte(fmt.Sprintf(" rc=$?; stty echo; PS1=$__spm_ps1; printf '\\n__SPM_%s_%%d__\\n' $rc\n", tok))); err != nil {
+	if err := s.Write([]byte(shellScaffold(tok))); err != nil {
 		return nil, "", internalErr(err)
 	}
 
 	deadline := time.Now().Add(timeout)
+	cancelled := false
 	var markerOff int64
 	var rc int64
 	found := false
@@ -859,6 +904,21 @@ func (srv *Server) runCore(s *Session, command string, timeout time.Duration, ma
 		}
 		if s.Shared.EOF() {
 			break
+		}
+		if !cancelled && cancel != nil {
+			select {
+			case <-cancel:
+				cancelled = true
+				interruptAndRearm(s, tok)
+				// Do not hold the shell for the rest of the timeout: give the
+				// interrupt a short grace to unwind, then release the lock even
+				// if the command ignored it. The next command's PRE handshake
+				// re-synchronises a shell that is still busy.
+				if grace := time.Now().Add(cancelGrace); grace.Before(deadline) {
+					deadline = grace
+				}
+			default:
+			}
 		}
 		if remaining := time.Until(deadline); remaining > 0 {
 			waitNotify(s.Shared, remaining)
@@ -926,6 +986,7 @@ const adoptedTaskCeiling = 30 * time.Minute
 func (srv *Server) trackAdoptedTask(s *Session, entry *taskEntry, tok string, cmdStart, maxOutput int64, strip bool) {
 	defer s.ioMu.Unlock()
 	deadline := time.Now().Add(adoptedTaskCeiling)
+	cancelled := false
 	for {
 		b, endOffset, _ := s.Shared.ReadStream(cmdStart)
 		if off, rc, ok := findMarker(b, cmdStart, tok); ok {
@@ -940,6 +1001,17 @@ func (srv *Server) trackAdoptedTask(s *Session, entry *taskEntry, tok string, cm
 		if s.Shared.EOF() {
 			entry.fail("session died while the task was running: " + s.DeathReason())
 			return
+		}
+		if !cancelled && entry.cancel != nil {
+			select {
+			case <-entry.cancel:
+				cancelled = true
+				interruptAndRearm(s, tok)
+				if grace := time.Now().Add(cancelGrace); grace.Before(deadline) {
+					deadline = grace
+				}
+			default:
+			}
 		}
 		if time.Now().After(deadline) {
 			entry.fail(fmt.Sprintf("task still running remotely after %s — the tracker stopped following it; the shell stays locked until the command ends", adoptedTaskCeiling))
@@ -1379,7 +1451,7 @@ func (srv *Server) sshShell(ctx context.Context, req *mcp.CallToolRequest, p Ssh
 	out, _, err := srv.runCore(s, p.Command,
 		time.Duration(int64Or(&p.TimeoutMS, 30000))*time.Millisecond,
 		int64Or(&p.MaxOutputBytes, 65536),
-		defaultTrue(p.StripANSI), true)
+		defaultTrue(p.StripANSI), true, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1390,7 +1462,7 @@ func (srv *Server) sshShell(ctx context.Context, req *mcp.CallToolRequest, p Ssh
 // pruned here so a long-lived server does not accumulate one per command.
 func (srv *Server) addTask(sessionID string) (string, *taskEntry) {
 	taskID := fmt.Sprintf("t%d", srv.nextTask.Add(1))
-	entry := &taskEntry{sessionID: sessionID, started: time.Now()}
+	entry := &taskEntry{sessionID: sessionID, started: time.Now(), cancel: make(chan struct{})}
 	srv.tasksMu.Lock()
 	srv.pruneTasksLocked()
 	srv.tasks[taskID] = entry
@@ -1426,7 +1498,7 @@ func (srv *Server) sshShellAsync(ctx context.Context, req *mcp.CallToolRequest, 
 		out, _, err := srv.runCore(s, p.Command,
 			time.Duration(int64Or(&p.TimeoutMS, 600000))*time.Millisecond,
 			int64Or(&p.MaxOutputBytes, 65536),
-			defaultTrue(p.StripANSI), false)
+			defaultTrue(p.StripANSI), false, entry.cancel)
 		if err != nil {
 			entry.fail(err.Error())
 			return
@@ -1490,11 +1562,10 @@ func (srv *Server) sshTaskCancel(ctx context.Context, req *mcp.CallToolRequest, 
 	entry.err = "cancelled"
 	sessionID := entry.sessionID
 	entry.mu.Unlock()
-	// Interrupt the remote foreground command; the queued scaffold lines
-	// then run, returning the shell to a clean prompt state.
-	if s := srv.sessions.Find(sessionID); s != nil {
-		_ = s.Write([]byte{0x03})
-	}
+	// The runner performs the interrupt: only it knows the marker token whose
+	// scaffold the tty flush destroyed, so only it can re-arm the shell and free
+	// the lock. A promoted/async task that is still running reacts within a tick.
+	entry.signalCancel()
 	srv.audit.Log(sessionID, "ssh_task_cancel", map[string]any{"task_id": p.TaskID})
 	return nil, SshTaskCancelOut{Cancelled: true}, nil
 }
